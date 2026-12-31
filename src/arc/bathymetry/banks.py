@@ -11,8 +11,10 @@ What a bank is depends on what the banks are for (find_banks' `at`, which arc.pi
 - "water" (bathymetry, Bathy_Use_Banks False): the DEM is the water's surface, and the banks are where it meets the
   land: half way between the last cell out from the stream cell no more than FLAT_WATER_DEPTH above the water level
   and the first above it, so that a channel the carve fills is only ever the DEM's water, and the cells where land
-  meets water keep their elevations. Never width-to-depth, which finds the bank tops. The water mask only stops the
-  DEM's water running more than MASK_REACH cells past its edge, as across a floodplain at the water's level.
+  meets water keep their elevations. Only higher ground the water mask has as water, with the DEM's water on both
+  sides of it, isn't the water's edge: a bar in the river, or a few cells the DEM didn't flatten. Never
+  width-to-depth, which finds the bank tops. The mask also stops the DEM's water running more than MASK_REACH cells
+  past its edge, as across a floodplain at the water's level.
   These are the carve's banks: the hydraulics divide the carved cross section at the bank tops all the same
   ("divide", arc.pipeline.dividing_banks).
 - "tops" (bathymetry, Bathy_Use_Banks True): the banks are the bankfull channel's tops, where the water spills out of
@@ -32,7 +34,7 @@ What a bank is depends on what the banks are for (find_banks' `at`, which arc.pi
   ran without bathymetry before 0.5.0.
 
 The water level is the DEM's water's surface (_water_level): beside a stream cell burned below it, the mask's flat
-water next to it, and otherwise the stream cell's own elevation.
+water next to it (or next to the cells burned with it), and otherwise the stream cell's own elevation.
 """
 from __future__ import annotations
 
@@ -253,9 +255,11 @@ def _flat_water_banks(elevations, spacing):
 def _water_level(elevations, land_cover, water):
     """The DEM's water's surface: where the mask's (or the land cover's) water next to the stream cell is flat, two
     cells or more within FLAT_WATER_DEPTH of each other on a side, their median (the lower side's), as beside a stream
-    cell burned below the water; otherwise the stream cell's own elevation, as without a mask. A cell half water and
-    half bank at the water's edge stands above the water, and the floodplain a mask that spills takes in higher still:
-    neither makes a flat run, so neither raises the level."""
+    cell burned below the water; otherwise the stream cell's own elevation, as without a mask. A stream line burned
+    slantwise to the cross section crosses it in more than one cell: a cell beside the stream cell no higher than it
+    (within FLAT_WATER_DEPTH), with the next above it, is burned too, and the water is looked for next to that. A cell
+    half water and half bank at the water's edge stands above the water, and the floodplain a mask that spills takes in
+    higher still: neither makes a flat run, so neither raises the level."""
     center = elevations.size // 2
     stream = float(elevations[center])
     if land_cover.size != elevations.size:
@@ -273,7 +277,9 @@ def _water_level(elevations, land_cover, water):
                 break
 
             if count and abs(elevations[j] - run[0]) > FLAT_WATER_DEPTH:
-                break
+                if count > 1 or run[0] > stream + FLAT_WATER_DEPTH:
+                    break
+                count = 0  # the cell before was burned with the stream cell
 
             run[count] = elevations[j]
             count += 1
@@ -285,17 +291,42 @@ def _water_level(elevations, land_cover, water):
 
 
 @njit(cache=True, error_model="numpy")
-def _water_edge_banks(elevations, spacing, level):
+def _past_a_bar(elevations, level, land_cover, water, j, step):
+    """The ordinate where the DEM's water goes on past the higher ground beyond ordinate j, its last on one side so
+    far, or j if it doesn't: past ground the mask has as water, to two cells or more of the mask's water within
+    FLAT_WATER_DEPTH of the level, as one alone may be a dip in a floodplain the mask spills onto."""
+    end = elevations.size - 1 if step > 0 else 0
+    k = j
+    while k != end and land_cover[k + step] == water and elevations[k + step] < OFF_RASTER_ELEVATION:
+        k += step
+        if k != end and land_cover[k + step] == water and abs(elevations[k] - level) <= FLAT_WATER_DEPTH \
+                and abs(elevations[k + step] - level) <= FLAT_WATER_DEPTH:
+            return k
+
+    return j
+
+
+@njit(cache=True, error_model="numpy")
+def _water_edge_banks(elevations, spacing, level, land_cover=_NO_LAND_COVER, water=np.nan):
     """The DEM's water's edges: each half way between the last ordinate out from the stream cell no more than
     FLAT_WATER_DEPTH above the water level and the first above it, so that n ordinates of water make a channel n
-    spacings wide and the first of land stays outside it. NaN on a side whose water runs off the raster."""
+    spacings wide and the first of land stays outside it. With a mask, the water goes on past a bar in it
+    (_past_a_bar). NaN on a side whose water runs off the raster."""
     center = elevations.size // 2
+    masked = land_cover.size == elevations.size
     out = np.full(2, np.nan)
     for side, step in enumerate((-1, 1)):
         end = elevations.size - 1 if step > 0 else 0
         j = center
-        while j != end and elevations[j + step] < OFF_RASTER_ELEVATION and elevations[j + step] <= level + FLAT_WATER_DEPTH:
-            j += step
+        while j != end and elevations[j + step] < OFF_RASTER_ELEVATION:
+            if elevations[j + step] <= level + FLAT_WATER_DEPTH:
+                j += step
+                continue
+
+            beyond = _past_a_bar(elevations, level, land_cover, water, j, step) if masked else j
+            if beyond == j:
+                break
+            j = beyond
 
         if j != end and elevations[j + step] < OFF_RASTER_ELEVATION:
             out[side] = (abs(j - center) + 0.5) * spacing
@@ -366,7 +397,7 @@ def _search_water(elevations, spacing, land_cover, water):
     """The banks at the DEM's water's edge, the mask's edge stopping it MASK_REACH cells past it (see the notes above),
     or NaNs."""
     level = _water_level(elevations, land_cover, water)
-    left, right = _held(elevations, spacing, *_water_edge_banks(elevations, spacing, level))
+    left, right = _held(elevations, spacing, *_water_edge_banks(elevations, spacing, level, land_cover, water))
     if land_cover.size == elevations.size:
         mask_left, mask_right = _land_cover_banks(land_cover, water, spacing)
         if not left >= 0.0 or (mask_left >= 0.0 and left > mask_left + MASK_REACH * spacing):
@@ -478,6 +509,29 @@ def _find_banks(elevations, spacing, land_cover, water, target_width, at=_ANY, c
     return _with_elevations(elevations, spacing, method, left, right)
 
 
+@njit(cache=True, error_model="numpy")
+def stops_within(elevations, land_cover, water, ceiling):
+    """Whether find_banks with this ceiling, and at "water", "tops" or "divide", looks no farther out than the first
+    ordinate above some level on each side, so that it finds the same banks however much longer the cross section is:
+    the ceiling, if there is one, and the water's edge (_water_level). The land cover has to show its water's end on
+    both sides already."""
+    if not ceiling >= 0.0:
+        return False
+
+    center = elevations.size // 2
+    level = max(float(elevations[center]) + min(ceiling, MAX_BANK_HEIGHT),
+                _water_level(elevations, land_cover, water) + FLAT_WATER_DEPTH)
+    for step in (-1, 1):
+        end = elevations.size - 1 if step > 0 else 0
+        j = center
+        while j != end and not elevations[j] > level:
+            j += step
+        if not elevations[j] > level:
+            return False
+
+    return True
+
+
 def find_banks(xs: XSection, *, target_width: float | None = None, land_cover: np.ndarray | None = None,
                water_value: float | None = None, at: str = "any", ceiling: float | None = None) -> Banks:
     """Find a cross section's banks (see the notes above for `at`).
@@ -561,6 +615,11 @@ def banks_for_width(xs: XSection, width: float) -> Banks:
         return _banks(xs, _TARGET_WIDTH, np.nan, np.nan, False)
     left, right = _target_width_banks(width, spacing, left_ordinates, right_ordinates)
     return _banks(xs, _TARGET_WIDTH, left, right, True)
+
+
+def with_distances(xs: XSection, banks: Banks, left: float, right: float) -> Banks:
+    """The same banks at other distances from the stream cell, with the ground's elevations there."""
+    return _banks(xs, METHODS.index(banks.method), left, right, banks.valid)
 
 
 def single_cell_banks(xs: XSection) -> Banks:

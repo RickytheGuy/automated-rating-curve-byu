@@ -12,6 +12,7 @@ from arc.bathymetry.bed_smoothing import (
     fill_reach_depths,
     smooth_channel_depths,
     smooth_reach_bed,
+    spike_slopes,
 )
 from arc.bathymetry.smoothing import ReachSections, SmoothedReach, order_reach
 from arc.xsection.slope import MAX_SLOPE
@@ -122,6 +123,22 @@ def test_a_nan_depth_is_filled_in_and_so_is_the_next_with_the_depth_before_them(
 
 
 # --- Smoothing a reach's bed --------------------------------------------------------------------------------------
+
+
+def test_a_depth_far_over_those_around_it_is_worked_out_again_with_their_slope() -> None:
+    """One cell's slope was nearly 0 for noise in the DEM's water. Depths that rise along the stream, shallow ones, those
+    missing and those deep for want of width, not slope, stay."""
+    stations = np.arange(12) * 30.0
+    depths = np.array([8.0, 9.0, 14.0, 10.0, 70.0, 12.0, 11.0, math.nan, 13.0, 40.0, 41.0, 42.0])
+    slopes = np.where(np.arange(12) == 4, 5e-5, 0.001)
+    np.testing.assert_array_equal(spike_slopes(depths, stations, slopes),
+                                  np.where(np.arange(12) == 4, 0.001, math.nan))
+    assert np.isnan(spike_slopes(depths, stations, np.full(12, 0.001))).all()
+    shallow = np.full(12, 0.4)
+    shallow[4] = 1.3
+    assert np.isnan(spike_slopes(shallow, stations, slopes)).all()
+    # Beyond SPIKE_REACH, a depth isn't among those around it
+    assert np.isnan(spike_slopes(depths[:5], np.arange(5) * 200.0, slopes[:5])).all()
 
 
 def test_the_bed_is_the_median_of_the_five_cross_sections_around_it() -> None:

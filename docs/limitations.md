@@ -79,10 +79,10 @@ to the water above or below.
 
 ## Rating curves and flood maps
 
-- **Cells without rating curves.** A cross section whose water spills over a bank before it carries the maximum flow,
-  to a discharge more than half the maximum flow away, gets no rating curve (`NO_RATING_CURVE`); one whose top
-  discharge isn't the maximum flow but within half of it is flagged `CURVE_SPILLS`. Curve2Flood fills between the
-  rated cells, and its flood maps can spread thin films of water from unrated cells at a channel's lip.
+- **Water that spills over a bank.** Without the standard step, a cross section whose water spills over a bank before
+  it carries the maximum flow has a rating curve that ends at the bank's top, at a smaller flow (`CURVE_SPILLS`), and
+  Curve2Flood keeps the water at that level above it. The low ground beyond the bank joins at once, all along the
+  reach, where a real river takes time to fill it, or never does.
 - **Cross sections only.** There are no bridges, culverts, weirs, levees with gaps, or junction losses: the ground
   the DEM shows is all there is.
 - **Steady flow, one flow a reach.** Each reach carries its own flows all along it, with no inflow between its ends

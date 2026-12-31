@@ -13,6 +13,8 @@ from arc.bathymetry.smoothing import (
     JUNCTION_TAPER,
     MIN_BANK_OBSERVATIONS,
     MIN_BANK_TOPS,
+    LAKE_WIDTHS,
+    WIDEST_CREEK,
     OUTLIER_SHARE,
     OUTLIER_SPREADS,
     ReachSections,
@@ -97,6 +99,38 @@ def test_banks_where_the_water_ends_are_kept_whatever_their_width() -> None:
     assert widths == ReachWidths(12.5, 20.0, 20.0)
     assert filtered[0] == banks[0]
     assert filtered[5].method == "target_width" and filtered[5].top_width == pytest.approx(20.0)
+
+
+def test_a_creek_does_not_take_the_width_of_the_river_it_ends_in() -> None:
+    """Eight of a creek's cross sections are in a river's open water, 400 m wide, and two on land, where the DEM can't
+    show a channel 5 m wide (cells are 10 m). Those two keep their own width, though the reach's 25th percentile width
+    is the river's. A channel wider than a cell that the water doesn't show, as a river's under a bridge, still
+    takes the reach's median, however wide."""
+    sections, banks = map(list, zip(*(section_with_banks(w, 10.0) for w in [400.0] * 8 + [5.0] * 2)))
+    banks = [b._replace(method=m, single_cell=m == "single_cell")
+             for b, m in zip(banks, ["water_edge"] * 8 + ["single_cell"] * 2)]
+    sections.append(flat_section(10.0))
+    banks.append(NO_BANKS)
+
+    filtered, widths = filter_reach_widths(sections, banks)
+
+    assert widths == ReachWidths(400.0, 400.0, 400.0)
+    assert filtered[:10] == banks[:10]
+    assert filtered[10].method == "target_width" and filtered[10].top_width == pytest.approx(400.0)
+
+
+@pytest.mark.parametrize("spacing", [10.0, 30.0])
+@pytest.mark.parametrize(("width", "given"), [(WIDEST_CREEK, True), (WIDEST_CREEK + 10.0, False)])
+def test_a_creek_takes_its_reach_s_width_up_to_as_many_metres_whatever_the_cells(width: float, given: bool, spacing: float
+                                                                                ) -> None:
+    sections, banks = map(list, zip(*(section_with_banks(w, spacing) for w in [width, width, width, 5.0])))
+    banks = [b._replace(method="water_edge") for b in banks[:3]] + [banks[3]._replace(method="single_cell",
+                                                                                      single_cell=True)]
+
+    filtered, _ = filter_reach_widths(sections, banks)
+
+    assert filtered[3].top_width == pytest.approx(width if given else 5.0)
+    assert (filtered[3].method == "target_width") == given
 
 
 def test_with_three_bank_tops_the_reach_s_widths_are_theirs() -> None:
@@ -333,15 +367,16 @@ def test_a_reach_whose_neighbours_have_no_cross_sections_is_turned_by_its_end_ob
 @pytest.mark.parametrize("neighbour", ["downstream", "upstream"])
 def test_a_reach_whose_neighbours_have_no_cross_sections_is_ordered_by_where_they_lie(neighbour: str) -> None:
     """Neither neighbour has cross sections, but on the stream raster the reach below lies beside its first cell (or
-    the reach above beside its last), so that end is downstream, though the observations are higher there and the
-    reach's line ends at the other."""
+    the reach above beside its last), so that end is downstream, though the observations are higher there. So it is with
+    a reach below though the reach's line ends at the other end too; without one, the line and the observations would
+    say otherwise together (see test_a_reach_joined_where_it_ends_runs_down_to_there)."""
     rows, cols = np.zeros(30, dtype=np.int64), np.arange(1, 31)
     observations = np.linspace(105.0, 95.0, 30)
     network = line_graph(1, 2) if neighbour == "downstream" else line_graph(2, 1)
     stream_cells = {1: (rows, cols), 2: (np.array([0]), np.array([0 if neighbour == "downstream" else 31]))}
 
     order, stations = order_reach(network, 1, rows, cols, 10.0, 10.0, {1: (rows, cols)}, observations,
-                                  stream_cells=stream_cells, outlets={1: (0, 31)})
+                                  stream_cells=stream_cells, outlets={1: (0, 31 if neighbour == "downstream" else 0)})
 
     assert order.tolist() == list(range(29, -1, -1))
     np.testing.assert_allclose(stations, 10.0 * np.arange(30))
@@ -895,3 +930,43 @@ def test_without_an_observation_anywhere_no_reach_gets_a_bank_elevation() -> Non
     smoothed = smooth_bank_elevations(network, reaches, 10.0, 10.0)
 
     assert all(np.isnan(result.bank_elevations).all() for result in smoothed.values())
+
+
+def test_a_reach_joined_where_it_ends_runs_down_to_there() -> None:
+    """Two rivers ended in one closed basin, each beside the other's last cell, and one ran up its 72 m from there. The
+    line says which end is which, if the elevations agree: a line drawn the other way is no reason to climb."""
+    network = nx.DiGraph([(2, 1)])
+    rows, cols = np.zeros(30, dtype=np.int64), np.arange(30)
+    cells = {1: (rows, cols), 2: (np.array([1]), np.array([29]))}
+    falls = np.linspace(72.0, 0.0, 30)
+    down, stations = order_reach(network, 1, rows, cols, 10.0, 10.0, cells, falls, outlets={1: (0, 29)})
+    assert down[0] == 0 and down[-1] == 29 and stations[0] == 0.0 and np.all(np.diff(stations) > 0)
+    for elevations, end in ((falls, (0, 0)), (falls[::-1], (0, 29))):
+        order, _ = order_reach(network, 1, rows, cols, 10.0, 10.0, cells, elevations, outlets={1: end})
+        assert order[0] == 29 and order[-1] == 0
+
+    # What lies below it still comes first
+    network.add_edge(1, 3)
+    order, _ = order_reach(network, 1, rows, cols, 10.0, 10.0, {**cells, 3: (np.array([1]), np.array([0]))}, falls,
+                           outlets={1: (0, 29)})
+    assert order[0] == 29 and order[-1] == 0
+
+
+@pytest.mark.parametrize(("lake", "beside", "given"), [
+    (LAKE_WIDTHS * 3.0 + 1.0, 1, False),  # one cross section across a lake
+    (LAKE_WIDTHS * 3.0 - 1.0, 1, True),  # a river wider than its drainage area says
+    (LAKE_WIDTHS * 3.0 + 1.0, 6, True)])  # most of the reach is that wide: it is the reach's own
+def test_a_lakes_width_isn_t_given_to_the_creek_that_ends_in_it(lake: float, beside: int, given: bool) -> None:
+    """One cross section across Powell Lake gave the 356 others of its creek its 2.3 km, dug into the mountains."""
+    sections = [flat_section() for _ in range(10)]
+    wide = banks_for_width(sections[0], lake)._replace(method="water_edge")
+    banks = [wide if k < beside else NO_BANKS for k in range(10)]
+    area_widths = np.full(10, 3.0)
+
+    filtered, widths = filter_reach_widths(sections, banks, area_widths)
+    assert widths.median == pytest.approx(lake)
+    assert filtered[:beside] == banks[:beside]
+    assert [b.valid for b in filtered[beside:]] == [given] * (10 - beside)
+    # Without widths by drainage area, nothing says it is a lake's
+    for unknown in (None, np.full(10, math.nan)):
+        assert all(b.valid for b in filter_reach_widths(sections, banks, unknown)[0])

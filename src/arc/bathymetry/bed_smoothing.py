@@ -13,7 +13,7 @@ smoothing put them in (smooth_bank_elevations):
    above it.
 
 With Bathy_Smooth_Bed off, the pipeline passes a window of 1 and no cap: only the depths are filled in, and each cross
-section keeps its own bed.
+section keeps its own bed, but for a depth far over those around it, which it works out again (spike_slopes).
 
 The reference level is the smoothed bank elevation with Bathy_Use_Banks, and otherwise the stream cell's elevation.
 The cap is `MAX_SLOPE`, so a bed may be as steep as a stream. A missing bed (no reference level) is
@@ -36,6 +36,9 @@ DEFAULT_DEPTH = 0.5  # the depth filled in with none before it to take
 MEDIAN_WINDOW = 5  # how many cross sections the running median of the bed takes in
 MAX_BED_GRADE = MAX_SLOPE  # the bed cap: how much the bed may rise or fall per metre along the stream
 SHORTEST_STEP = 0.1  # metres: the cap allows at least this much distance between cross sections
+SPIKE = 2.0  # a depth over this many times the median of those around it, and over SPIKE_RISE more, is a spike
+SPIKE_RISE = 1.0  # m
+SPIKE_REACH = 150.0  # m: how far along the stream, either way, those around it are
 
 
 class ChannelDepths(NamedTuple):
@@ -84,6 +87,33 @@ def fill_reach_depths(network: nx.DiGraph, depths: Mapping[int, Sequence[float]]
         filled[reach] = values
 
     return filled
+
+
+@njit(cache=True, error_model="numpy")
+def spike_slopes(depths, stations, slopes):
+    """The slope to work out each spike's depth (see SPIKE) again with: the median of those within SPIKE_REACH of it,
+    where that is steeper than its own, and NaN for every other cross section. The depths are a reach's, in order along
+    the stream at these stations (metres), and the slopes those they were worked out with. A depth goes with the slope
+    to the -0.3, and a slope measured over a few cells of a DEM's water is nearly 0 at some cells for a few centimetres
+    of noise. The depth isn't just taken from
+    those around it, as the channel must still carry its baseflow at its own level. Depths that aren't above 0 and
+    finite are left out."""
+    known = (depths > 0.0) & (depths < np.inf)
+    out = np.full(depths.size, np.nan)
+    first = last = 0  # those around cross section i are first to last - 1
+    for i in range(depths.size):
+        while stations[first] < stations[i] - SPIKE_REACH:
+            first += 1
+        while last < depths.size and stations[last] <= stations[i] + SPIKE_REACH:
+            last += 1
+        if known[i] and depths[i] > SPIKE_RISE:
+            near = known[first:last]
+            around = np.median(depths[first:last][near])
+            slope = np.median(slopes[first:last][near])
+            if depths[i] > max(SPIKE * around, around + SPIKE_RISE) and slope > slopes[i]:
+                out[i] = slope
+
+    return out
 
 
 @njit(cache=True, error_model="numpy")

@@ -6,11 +6,11 @@ one of five methods (see [Distances along the stream](#distances-along-the-strea
 
 | Method | Each cell's slope |
 | --- | --- |
-| `local_average` | The mean of the slopes from the cell to the other cells of its reach within `Gen_Slope_Dist` cells of it, kept between 0.00001 and 0.5. |
+| `local_average` | The mean of the slopes from the cell to the other cells of its reach within `Gen_Slope_Dist` cells of it, kept between 0.00005 and 0.5. |
 | `local_average_corrected` (default) | The local average, kept between two percentiles of the slopes between pairs of the reach's cells (`Slope_Low_Percentile` and `Slope_High_Percentile`, 5 and 95 by default). This narrows the spread of slopes along a reach. |
 | `reach_average` | The reach's median slope, from the slopes between all pairs of its cells within `Gen_Slope_Dist` cells of each other (leaving out level pairs), between the same two percentiles. Every cell of a reach gets the same slope. |
-| `end_points` | The drop between the two ends of the reach's line in `StrmShp_File` over its length, at least 0.00001. Every cell of a reach gets the same slope. The reach's line is the first whose field named as `Flow_File_ID` is (as `reach_id` is, in a run that builds only representative cross sections) holds the reach's ID. |
-| `local_fit` | The fall of the straight line fitted by least squares to the elevations of the `2 × Gen_Slope_Dist + 1` cells nearest the cell along the stream (as many near the reach's ends, more on one side), against their distance along the stream, kept between 0.00001 and 0.5. A rise between cells offsets a fall, where the methods above count both as falls. Which way is downhill is the way the line through the whole reach falls, and that line's fall is the reach's slope. The percentiles aren't used. |
+| `end_points` | The drop between the two ends of the reach's line in `StrmShp_File` over its length, at least 0.00005. Every cell of a reach gets the same slope. The reach's line is the first whose field named as `Flow_File_ID` is (as `reach_id` is, in a run that builds only representative cross sections) holds the reach's ID. |
+| `local_fit` | The fall of the straight line fitted by least squares to the elevations of the `2 × Gen_Slope_Dist + 1` cells nearest the cell along the stream (as many near the reach's ends, more on one side), against their distance along the stream, kept between 0.00005 and 0.5. A rise between cells offsets a fall, where the methods above count both as falls. Which way is downhill is the way the line through the whole reach falls, and that line's fall is the reach's slope. The percentiles aren't used. |
 
 A reach with the same slope all along has both percentiles equal, and keeps that slope.
 

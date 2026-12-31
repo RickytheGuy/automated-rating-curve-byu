@@ -136,6 +136,10 @@ class Configs:
     # An outlet takes its reach's point nearest its last cross section, if one is within OUTLET_REACH cells
     # (arc.standard_step), and beyond the point's flows, normal depth as far above or below as at the nearest of them.
     outlet_wse_file: os.PathLike | None = None
+    # The sea's water surface (m, in the DEM's datum), where the DEM's cells without data are the sea: the hydraulics
+    # then have open water at this level there, for SEA_REACH metres from land (arc.pipeline), and not a wall, which
+    # leaves a river's last cells a slot as wide as the land beside them. The bathymetry's banks don't change.
+    sea_level: float | None = None
 
     # Output files
     print_vdt_database: os.PathLike | None = None

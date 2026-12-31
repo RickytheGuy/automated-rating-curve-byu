@@ -7,8 +7,9 @@ carve_channel). smooth_bank_elevations does it all, a reach at a time:
    widths are the reach's, and every other cross section, and a bank top narrower than their 25th percentile or
    wider than their 75th, gets banks for their median width. Otherwise, as with the banks at the water, a channel
    narrower than its reach's 25th percentile width or wider than its 75th, or one without valid banks, gets banks for
-   the reach's median width instead, unless its banks are where the water ends in the water mask or the land cover
-   (filter_reach_widths).
+   the reach's median width instead, unless its banks are where the water ends in the water mask or the land cover,
+   or it is a creek a cell wide and that median is over WIDEST_CREEK metres: the water of the river the creek ends
+   in, or of a pond it runs through, isn't as wide as the creek (filter_reach_widths).
 2. Observations: each cross section's lower bank above its stream cell, as found, is an observation of the bank
    elevation. With four or more in a reach, those below its 2nd percentile or above its 97th are left out
    (reach_bank_observations). The banks the width filter gave a cross section aren't observations: they are the ground
@@ -74,6 +75,12 @@ OUTLIER_SPREADS = 3.0
 OUTLIER_SHARE = 0.25
 # With this many bank tops (width-to-depth) or more, a reach's widths are theirs (filter_reach_widths)
 MIN_BANK_TOPS = 3
+# The widest reach's median (m) that a channel too narrow to see is given (filter_reach_widths).
+WIDEST_CREEK = 150.0
+# A reach's width is a lake's, not its own, where fewer than this share of its cross sections show one and their median
+# is over this many times its drainage area's width (_a_lakes_width).
+LAKE_SHARE = 0.5
+LAKE_WIDTHS = 4.0
 JUNCTION_TAPER = 500.0  # metres either side of a junction over which two reaches' bank elevations are made to meet
 # The methods of banks found at the water's edge, the mask's or the land cover's (land_cover) or the DEM's with the
 # banks at the water (water_edge): the water shows the channel's width, where the DEM's banks are only an estimate
@@ -97,6 +104,7 @@ class ReachSections(NamedTuple):
     sections: Sequence[XSection]
     banks: Sequence[Banks]
     ceilings: np.ndarray | None = None
+    area_widths: np.ndarray | None = None  # each one's width by its drainage area (NaN for none), where configured
 
 
 class SmoothedReach(NamedTuple):
@@ -114,7 +122,8 @@ class SmoothedReach(NamedTuple):
 # --- One reach ----------------------------------------------------------------------------------------------------
 
 
-def filter_reach_widths(sections: Sequence[XSection], banks: Sequence[Banks]) -> tuple[list[Banks], ReachWidths | None]:
+def filter_reach_widths(sections: Sequence[XSection], banks: Sequence[Banks], area_widths: np.ndarray | None = None
+                        ) -> tuple[list[Banks], ReachWidths | None]:
     """A reach's banks with its outlying widths replaced, and the percentiles of the widths it works from
     (reach_widths).
 
@@ -127,7 +136,14 @@ def filter_reach_widths(sections: Sequence[XSection], banks: Sequence[Banks]) ->
     Otherwise a valid channel narrower than the 25th percentile of the valid widths or wider than the 75th, and a cross
     section without valid banks, get banks for the median width. Banks found where the water ends in the water mask or
     the land cover stay as they are: the water shows the channel's width, where the DEM's banks are only an estimate
-    of it. They count towards the percentiles all the same.
+    of it. They count towards the percentiles all the same. So does a single-cell channel, one the width power law says
+    is too narrow to see, where the median is over WIDEST_CREEK metres: most of the reach's cross sections then stand
+    in water that isn't the creek's, as where it ends in a big river's. Carved that wide, a creek's last cells on land
+    cut a shelf at their own level through whatever stands within the river's width of them.
+
+    Nor does a lake's width go to the rest of a reach that ends in it: where few of the reach's cross sections show a
+    width, and it is many times its drainage area's (`area_widths`; _a_lakes_width), the others keep the banks they have,
+    if any.
 
     Where a cross section can't be rebuilt (it is off the raster on one side of the stream cell), its banks stay as
     they were. The percentiles are None, and the banks unchanged, if no cross section has valid banks.
@@ -142,8 +158,12 @@ def filter_reach_widths(sections: Sequence[XSection], banks: Sequence[Banks]) ->
     
     tops = _bank_tops(banks) >= MIN_BANK_TOPS
     q25, median, q75 = widths
+    if not tops and _a_lakes_width(banks, median, area_widths):
+        return banks, widths
+
     for k, (xs, b) in enumerate(zip(sections, banks)):
-        if b.valid and not tops and b.method in WATER_BANKS:
+        if b.valid and not tops and (b.method in WATER_BANKS or b.single_cell
+                                     and median > WIDEST_CREEK):
             continue
 
         if not b.valid or (tops and b.method != BANK_TOP) or b.top_width < q25 or b.top_width > q75:
@@ -164,6 +184,19 @@ def reach_widths(banks: Sequence[Banks]) -> ReachWidths | None:
         return None
     
     return ReachWidths(*(float(p) for p in np.percentile(widths, [25, 50, 75])))
+
+
+def _a_lakes_width(banks: Sequence[Banks], median: float, area_widths: np.ndarray | None) -> bool:
+    """Whether a reach's median width is that of a lake it ends in or passes, not its own: fewer than LAKE_SHARE of its
+    cross sections show one, and it is over LAKE_WIDTHS times the median of the widths by drainage area. Without those,
+    it isn't known to be."""
+    if area_widths is None:
+        return False
+
+    known = np.asarray(area_widths, dtype=np.float64)
+    known = known[np.isfinite(known) & (known > 0.0)]
+    shown = sum(1 for b in banks if b.valid and not b.single_cell)
+    return known.size > 0 and shown < LAKE_SHARE * len(banks) and median > LAKE_WIDTHS * float(np.median(known))
 
 
 def _bank_tops(banks: Sequence[Banks]) -> int:
@@ -209,7 +242,8 @@ def below_ceilings(observations, banks: Sequence[Banks], ceilings) -> np.ndarray
 def order_reach(network: nx.DiGraph, reach: int, rows, cols, dx: float, dy: float,
                 cells: Mapping[int, tuple[np.ndarray, np.ndarray]], observations, *,
                 stream_cells: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
-                outlets: Mapping[int, tuple[int, int]] | None = None) -> tuple[np.ndarray, np.ndarray]:
+                outlets: Mapping[int, tuple[int, int]] | None = None,
+                left_out: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None) -> tuple[np.ndarray, np.ndarray]:
     """A reach's cross sections in order from upstream to downstream, and their stations in metres from the upstream
     one.
 
@@ -222,9 +256,30 @@ def order_reach(network: nx.DiGraph, reach: int, rows, cols, dx: float, dy: floa
     before its lowest, or else (a reach with neighbours that have no cells, or highest and lowest at one cross
     section) whichever end's ten nearest observations have the higher mean, wherever along the reach they are. Those
     are noisy where the water is flat, which is why the network and the line come first.
+
+    A reach upstream can also join it at its downstream end, as two rivers that end in the same closed basin do. So
+    where nothing downstream has cross sections or cells, and the order the reaches upstream give climbs, the
+    downstream end is where the line ends, if that is the other one.
+
+    `left_out` holds each reach's cells that have no cross section because they lie in a larger river
+    (arc.bathymetry.larger_rivers). They count as cross sections here, so that a reach is in the order it has with
+    them: what's left of a creek that runs beside its river can have its upper end the nearer to it.
     """
     rows = np.asarray(rows, dtype=np.int64)
     cols = np.asarray(cols, dtype=np.int64)
+    if left_out:
+        near = [reach, *network.successors(reach), *network.predecessors(reach)]
+        if any(n in left_out for n in near):
+            joined = {n: tuple(np.concatenate(both) for both in zip(*(c[n] for c in (cells, left_out) if n in c)))
+                      for n in near if n in cells or n in left_out}
+            own = left_out.get(reach, (np.empty(0, np.int64), np.empty(0, np.int64)))
+            ordered = _order_by_neighbours(network, reach, np.concatenate((rows, own[0])),
+                                           np.concatenate((cols, own[1])), dx, dy, joined)
+            if ordered is not None:
+                order, stations = ordered
+                kept = order < rows.size
+                return order[kept], stations[kept] - stations[kept][:1]
+
     ordered = _order_by_neighbours(network, reach, rows, cols, dx, dy, cells)
     if ordered is None and stream_cells is not None:
         ordered = _order_by_neighbours(network, reach, rows, cols, dx, dy, stream_cells)
@@ -232,6 +287,15 @@ def order_reach(network: nx.DiGraph, reach: int, rows, cols, dx: float, dy: floa
         row, col = outlets[reach]
         ordered = downstream_order(rows, cols, dx, dy, downstream_cells=(np.array([row]), np.array([col])))
     if ordered is not None:
+        below = any(s in known and len(known[s][0]) for s in network.successors(reach)
+                    for known in (cells, stream_cells or {}))
+        if not below and outlets is not None and reach in outlets and _higher_end_is_downstream(
+                np.asarray(observations, dtype=np.float64)[ordered[0]], False):
+            row, col = outlets[reach]
+            by_line = downstream_order(rows, cols, dx, dy, downstream_cells=(np.array([row]), np.array([col])))
+            if by_line is not None and np.flatnonzero(ordered[0] == by_line[0][-1])[0] < rows.size // 2:
+                return by_line
+
         return ordered
 
     stations = along_stream_stations(rows, cols, dx, dy)
@@ -475,13 +539,15 @@ def taper_junctions(network: nx.DiGraph, smoothed: Mapping[int, SmoothedReach], 
 def smooth_bank_elevations(network: nx.DiGraph, reaches: Mapping[int, ReachSections], dx: float,
                            dy: float, *, smooth: bool = True,
                            stream_cells: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None,
-                           outlets: Mapping[int, tuple[int, int]] | None = None) -> dict[int, SmoothedReach]:
+                           outlets: Mapping[int, tuple[int, int]] | None = None,
+                           left_out: Mapping[int, tuple[np.ndarray, np.ndarray]] | None = None
+                           ) -> dict[int, SmoothedReach]:
     """Smooth the bank elevations of every reach's cross sections (see the notes above), or with smooth=False, give
     each its own.
 
     `network` runs from each reach to the one downstream of it (reach_network), and orders each reach's cross sections,
-    with stream_cells and outlets where no neighbour has cross sections (see order_reach). Every reach with cross
-    sections must be in it. dx and dy are the cells' width and height in metres.
+    with stream_cells and outlets where no neighbour has cross sections, and the cells left_out in a larger river (see
+    order_reach). Every reach with cross sections must be in it. dx and dy are the cells' width and height in metres.
     """
     missing = sorted(reach for reach in reaches if reach not in network)
     if missing:
@@ -499,7 +565,7 @@ def smooth_bank_elevations(network: nx.DiGraph, reaches: Mapping[int, ReachSecti
         thalwegs = np.array([float(xs.elevations[xs.elevations.size // 2]) for xs in sections.sections])
         # The observations are the banks as found, not the width filter's (see the notes above)
         if smooth:
-            banks, widths = filter_reach_widths(sections.sections, sections.banks)
+            banks, widths = filter_reach_widths(sections.sections, sections.banks, sections.area_widths)
             observations, _, _ = reach_bank_observations(sections.sections, sections.banks)
         else:
             banks, widths = list(sections.banks), None
@@ -520,7 +586,7 @@ def smooth_bank_elevations(network: nx.DiGraph, reaches: Mapping[int, ReachSecti
         observations = observed if keep_walls else below
         sections = reaches[reach]
         order, stations = order_reach(network, reach, sections.rows, sections.cols, dx, dy, cells, observations,
-                                      stream_cells=stream_cells, outlets=outlets)
+                                      stream_cells=stream_cells, outlets=outlets, left_out=left_out)
         prepared[reach] = (banks, widths, observations, order, stations, thalwegs)
 
     # The whole site's bank height, for reaches without observations of their own

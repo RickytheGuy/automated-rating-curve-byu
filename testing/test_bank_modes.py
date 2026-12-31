@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from arc.bathymetry import find_banks
-from arc.bathymetry.banks import FLAT_WATER_DEPTH, MASK_REACH, _water_level
+from arc.bathymetry.banks import FLAT_WATER_DEPTH, MASK_REACH, _water_level, stops_within
 from arc.pipeline import banks_at
 from arc.xsection.xsection import XSection
 
@@ -71,6 +71,19 @@ def test_a_mask_that_runs_onto_the_bank_or_the_floodplain_doesn_t_raise_the_wate
     assert _water_level(z, mask_of(z, 1 + extra, 1 + extra), 1.0) == pytest.approx(WATER)
 
 
+def test_beside_two_burned_cells_the_water_level_is_the_flat_water_past_them() -> None:
+    """A line burned slantwise crosses the cross section in two cells. Taken for the water, the second left the burn as
+    the whole river: 2 cells of the Mississippi's 57, and a bed 954 m down."""
+    z = channel(water_cells=5)
+    z[40:42] = WATER - 0.24, WATER - 0.22
+    m = mask_of(z, 5, 5)
+    m[39] = 0.0  # the river's bank is beside the stream cell on the left
+    z[39] = WATER + 0.9
+    assert _water_level(z, m, 1.0) == pytest.approx(WATER)
+    banks = find_banks(xs(z), land_cover=m, water_value=1.0, at="water")
+    assert (banks.left, banks.right) == pytest.approx((0.5 * SPACING, 5.5 * SPACING))
+
+
 # --- Without Bathy_Use_Banks: the water's edge -------------------------------------------------------------------
 
 
@@ -98,6 +111,24 @@ def test_the_mask_stops_flat_water_running_across_a_floodplain_at_its_level() ->
     banks = find_banks(xs(z), land_cover=m, water_value=1.0, at="water")
     assert (banks.left, banks.right) == pytest.approx((3.5 * SPACING, 3.5 * SPACING))
     assert MASK_REACH == 2
+
+
+@pytest.mark.parametrize("in_the_mask", [True, False])
+def test_the_water_goes_on_past_a_bar_the_mask_has_as_water(in_the_mask: bool) -> None:
+    """Two cells the DEM didn't flatten, in the river. An island the mask leaves out is the river's edge."""
+    z = channel(water_cells=8)
+    z[42:44] = WATER + 0.7
+    m = mask_of(z, 8, 8)
+    m[42:44] = in_the_mask
+    banks = find_banks(xs(z), land_cover=m, water_value=1.0, at="water")
+    assert (banks.left, banks.right) == pytest.approx((8.5 * SPACING, (8.5 if in_the_mask else 1.5) * SPACING))
+
+
+def test_a_dip_in_a_floodplain_the_mask_spills_onto_is_no_water_past_a_bar() -> None:
+    z = channel(water_cells=3, bank=0.5, edge=0.3)
+    z[50] = WATER
+    banks = find_banks(xs(z), land_cover=mask_of(z, 3, 15), water_value=1.0, at="water")
+    assert (banks.left, banks.right) == pytest.approx((3.5 * SPACING, 3.5 * SPACING))
 
 
 def test_beside_a_burned_stream_cell_the_banks_are_the_water_s_edge() -> None:
@@ -272,3 +303,31 @@ def test_an_unknown_at_is_refused() -> None:
 
 def test_flat_water_depth_is_the_water_s_tolerance() -> None:
     assert FLAT_WATER_DEPTH == pytest.approx(0.1)
+
+
+# --- How far out finding the banks looks ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("at", ["water", "tops", "divide"])
+def test_banks_a_short_cross_section_stops_within_are_the_whole_one_s(at: str) -> None:
+    """Where stops_within says finding the banks looks no farther than a cross section goes, they are the banks of the
+    longer one it's cut from, with a water mask and without one; and it says so of most cut past their banks."""
+    rng = np.random.default_rng(12)
+    stopped = 0
+    for _ in range(600):
+        z = channel(int(rng.integers(1, 6)), float(rng.uniform(0.5, 6.0)), float(rng.uniform(0.05, 1.0)),
+                    float(rng.uniform(0.0, 0.05)), half=60) + rng.uniform(0.0, 0.5, 121)
+        z += np.where(np.abs(np.arange(121) - 60) > 45, rng.uniform(0.0, 40.0), 0.0)
+        cut = slice(60 - (half := int(rng.integers(8, 50))), 60 + half + 1)
+        mask = None if rng.random() < 0.3 else mask_of(z, *rng.integers(1, 7, 2))
+        ceiling = float(rng.uniform(0.0, 8.0))
+        water = (np.empty(0), np.nan) if mask is None else (mask[cut], 1.0)
+        if not stops_within(z[cut], *water, ceiling):
+            continue
+
+        stopped += 1
+        whole, short = (find_banks(xs(z[part]), land_cover=None if mask is None else mask[part],
+                                   water_value=None if mask is None else 1.0, at=at, ceiling=ceiling)
+                        for part in (slice(None), cut))
+        np.testing.assert_equal(tuple(short), tuple(whole))
+    assert stopped > 200

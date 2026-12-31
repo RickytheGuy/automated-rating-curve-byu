@@ -7,9 +7,14 @@ crosses fastest, so consecutive ordinates are in different cells.
 Where cross sections overlap, a cell takes the mean of the elevations burned into it, whatever order they come in.
 The cell at a cross section's centre is the exception: it takes that centre's elevation, which is the bed its rating
 curve was worked out on (the VDT database's Elev), whatever its neighbours' channels burn there. A cell at the centre
-of more than one cross section (the low spot can move two onto one cell) takes the mean of their centres. Only the
-ordinates whose ground the carve changed, and the centre, are burned, and nothing of a cross section the carve left as
-it was (or that wasn't carved): its centre takes whatever its neighbours burn there, or the gap fill.
+of more than one cross section (the low spot can move two onto one cell) takes the mean of their centres.
+
+A cell is the largest river's whose own channel it lies in (Burns.add's own), and takes nothing from cross sections of
+rivers with less than half its flow or more than twice it: a creek's cross sections beside the river don't make its bed
+shallower, nor do the river's that run up the creek's mouth, beyond its own channel, deepen the creek's.
+
+Only the ordinates whose ground the carve changed, and the centre, are burned, and nothing of a cross section the carve
+left as it was (or that wasn't carved): its centre takes whatever its neighbours burn there, or the gap fill.
 
 Once every cross section is burned in, fill_sparse_gaps fills each cell without bathymetry that has some in at least four of the eight cells around it
 with their mean. Without Bathy_Use_Banks the channel should only lower the ground, so given the DEM it first drops
@@ -142,40 +147,76 @@ class Burns:
     """Carved cross sections gathered to be burned into a bathymetry raster at once, giving what burn_into_raster would
     have burned into a float32 raster of NaN one by one: each cell's ordinates are burned in the order they came, and a
     cell's mean depends on its own ordinates alone. It takes memory only for the ordinates burned, not for a raster or
-    the counts burn_into_raster keeps for every cell."""
+    the counts burn_into_raster keeps for every cell. Unlike it, where rivers of different sizes overlap it burns the
+    larger one's alone (see the notes above)."""
 
     def __init__(self, shape: tuple[int, int]):
         self.shape = (int(shape[0]), int(shape[1]))
-        self._cells, self._elevations, self._centres = [], [], []
+        self._cells, self._elevations, self._kinds, self._flows = [], [], [], []
 
-    def add(self, rows: np.ndarray, cols: np.ndarray, elevations: np.ndarray, changed: np.ndarray) -> None:
-        """A carved cross section, as burn_into_raster takes it."""
-        cells, values, centres = _ordinates_to_burn(rows, cols, elevations, changed, *self.shape)
+    def add(self, rows: np.ndarray, cols: np.ndarray, elevations: np.ndarray, changed: np.ndarray, flow: float = 0.0,
+            own: tuple[int, int] | None = None) -> None:
+        """A carved cross section, as burn_into_raster takes it, of a river with this flow, whose own channel is `own`
+        ordinates to the left and right of the centre (None for all of them)."""
+        left, right = (elevations.size, elevations.size) if own is None else own
+        cells, values, kinds = _ordinates_to_burn(rows, cols, elevations, changed, *self.shape, left, right)
         if cells.size:
             self._cells.append(cells)
             self._elevations.append(values)
-            self._centres.append(centres)
+            self._kinds.append(kinds)
+            self._flows.append(flow)
 
     def burned(self) -> SparseRaster:
         """The raster with them all burned in."""
         if not self._cells:
             return SparseRaster(self.shape, np.empty(0, np.int64), np.empty(0, np.float32))
         
-        cells = np.concatenate(self._cells)
+        cells, kinds = np.concatenate(self._cells), np.concatenate(self._kinds)
+        order = np.argsort(cells, kind="stable")
+        if min(self._flows) != max(self._flows):
+            order = order[_of_the_largest(cells, kinds, np.repeat(np.array(self._flows, dtype=np.float32),
+                                                                  [c.size for c in self._cells]), order)]
         return SparseRaster(self.shape, *_burned_values(cells, np.concatenate(self._elevations),
-                                                        np.concatenate(self._centres),
-                                                        np.argsort(cells, kind="stable")))
+                                                        (kinds & _CENTRE) > 0, order))
+
+
+_CENTRE, _OWN = 1, 2  # an ordinate's kind: at its cross section's centre, and in its river's own channel (or both)
+SAME_RIVER = 2.0  # rivers whose flows are within this many times each other's burn a cell together
 
 
 @njit(cache=True, error_model="numpy")
-def _ordinates_to_burn(rows, cols, elevations, changed, nrows, ncols):
-    """The cells (row * ncols + col) burn_into_raster burns, their elevations, and which are the centre."""
+def _of_the_largest(cells, kinds, flows, order):
+    """Which of the ordinates, sorted by cell (order), are burned: at a cell in a river's own channel, those of rivers
+    with a flow like that of the largest such river, and all of them elsewhere."""
+    keep = np.ones(order.size, np.bool_)
+    first = 0
+    while first < order.size:
+        last = first
+        largest = -1.0
+        while last < order.size and cells[order[last]] == cells[order[first]]:
+            if kinds[order[last]] & _OWN and flows[order[last]] > largest:
+                largest = flows[order[last]]
+            last += 1
+
+        if largest >= 0.0:
+            for i in range(first, last):
+                flow = flows[order[i]]
+                keep[i] = largest <= SAME_RIVER * flow and flow <= SAME_RIVER * largest
+        first = last
+
+    return keep
+
+
+@njit(cache=True, error_model="numpy")
+def _ordinates_to_burn(rows, cols, elevations, changed, nrows, ncols, left, right):
+    """The cells (row * ncols + col) burn_into_raster burns, their elevations, and their kinds: the centre, and those
+    in the river's own channel, `left` and `right` ordinates out from it."""
     size = elevations.size
     cells = np.empty(size, np.int64)
     values = np.empty(size, np.float64)
-    centres = np.zeros(size, np.bool_)
+    kinds = np.zeros(size, np.uint8)
     if not changed.any():
-        return cells[:0], values[:0], centres[:0]
+        return cells[:0], values[:0], kinds[:0]
     
     centre = size // 2
     count = 0
@@ -186,11 +227,11 @@ def _ordinates_to_burn(rows, cols, elevations, changed, nrows, ncols):
         if 0 <= r < nrows and 0 <= c < ncols:
             cells[count] = r * ncols + c
             values[count] = elevations[k]
-            centres[count] = k == centre
+            kinds[count] = (_CENTRE if k == centre else 0) + (_OWN if -left <= k - centre <= right else 0)
             count += 1
 
     # Copies: Burns keeps them until the raster is made, and a slice would keep the whole cross section's arrays with it
-    return cells[:count].copy(), values[:count].copy(), centres[:count].copy()
+    return cells[:count].copy(), values[:count].copy(), kinds[:count].copy()
 
 
 @njit(cache=True, error_model="numpy")

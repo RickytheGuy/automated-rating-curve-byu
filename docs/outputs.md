@@ -26,12 +26,14 @@ of the water.
 ![A cross section at its maximum flow, and its channel carved below the DEM's water surface](images/cross_section.svg)
 
 Where water spills over a bank into lower ground, the discharge jumps, and the cross section can't carry exactly the
-maximum flow. A stream cell only gets a rating curve if the discharge at its top is within half of the maximum flow
-either way.
+maximum flow. Its rating curve ends at the bank's top, where the water stands at every flow from what the channel
+carries to what it does with the low ground, and at a flow below the maximum. The standard step, which works each
+cell's water out again at its own flows, goes on up to the maximum flow.
 
-With a baseflow (`Flow_File_BF`, above 0.001 m³/s), the first step's discharge is set 0.001 m³/s below the baseflow if
-it was at or above it, so that the baseflow lies inside the rating curve, and its velocity to that discharge over its
-area. It keeps the top width and water surface of its depth.
+With a baseflow (`Flow_File_BF`), the last step that carries less than it is moved to it (or the first step, where none
+does), so that the baseflow's own water is in the rating curve. Where the bathymetry carved the channel for its
+baseflow, the water up to it is held at most at the level it was carved to, between its banks. The water read between
+the steps either side of the baseflow could stand over them.
 
 The VDT database keeps the steps; the curve file fits power laws to them. For the cross section above:
 
@@ -50,7 +52,7 @@ for its baseflow, holds the water at flows up to the baseflow at most at the lev
 
 The rating curves change in two ways:
 
-- The flows are the same along each reach: one just below the baseflow, so that the baseflow is one of the flows, and
+- The flows are the same along each reach: the baseflow, however small, and
   `VDT_Database_NumIterations` − 1 shares of the maximum flow crowded towards the small flows, (j / (N − 1))<sup>1.5</sup>,
   up to the maximum flow itself (see [Standard Step](standard_step.md#how-the-flows-are-spaced)). Read between two
   flows, the baseflow's water would otherwise be a line from the held water below it to the step's above it.
@@ -137,7 +139,7 @@ decided for it, then a row for each cell skipped for want of a slope.
 | `Valley_Section` | Whether its overbanks were taken square to the valley (`Valley_Sections`). |
 | `Subcell` | Whether its narrow channel was reconstructed below the cell scale (`Subcell_Channels`). |
 | `Threads` | How many of the river's other threads lie beside its channel, sharing its water surface (`Flow_Through_Threads`; see [Flow-Through Threads](flow_through_threads.md)). |
-| `Rating_Curve` | `rated`, or why not: `no_slope`, `no_cross_section` (its centre had no data), `reach_dropped` (no bank elevation anywhere in its reach, with `Bathy_Use_Banks`), `no_curve` (the discharge at its top is more than half the maximum flow away from it) or `edge` (`Drop_Edge_Sections`). |
+| `Rating_Curve` | `rated`, or why not: `no_slope`, `in_larger_river` (it lies in the channel of a larger river its reach flows into), `no_cross_section` (its centre had no data), `reach_dropped` (no bank elevation anywhere in its reach, with `Bathy_Use_Banks`), `no_curve` (it never carries the maximum flow) or `edge` (`Drop_Edge_Sections`). |
 | `Step_Held`, `Step_Critical` | With `Standard_Step`, at how many of its flows the water was held at the baseflow level, and at how many it was at critical depth. |
 | `QA_Flag`, `QA` | The sum of the flags below that apply, and their names joined by `|`. |
 
@@ -159,6 +161,7 @@ database carry each rated cell's `QA_Flag` too.
 | `CURVE_SPILLS` | 1024 | Its rating curve's top discharge isn't the maximum flow: its water spills over a bank there. |
 | `STEP_HELD` | 2048 | The standard step held its water at its baseflow level at some flow. |
 | `STEP_CRITICAL` | 4096 | The standard step put its water at critical depth at some flow (see [Limitations](limitations.md#steep-reaches)). |
+| `IN_LARGER_RIVER` | 8192 | It has no cross section: it lies in the channel of a larger river its reach flows into (see [Bathymetry](bathymetry.md#where-a-creek-runs-into-a-larger-river)). |
 
 To find the cells with a flag, test its bit: in pandas, `log[(log.QA_Flag & 4) > 0]` for `NO_BANKS_FOUND`.
 

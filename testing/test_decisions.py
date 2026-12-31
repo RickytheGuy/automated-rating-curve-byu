@@ -48,8 +48,9 @@ def test_the_decision_log_has_a_row_for_each_stream_cell(site_run) -> None:
     np.testing.assert_array_equal(log["Stream_Col"], results.cells.cols)
     np.testing.assert_array_equal(log["QA_Flag"], results.qa_flags)
     assert set(log["Slope_Source"]) <= {"cell", "reach", "neighbours"}
-    assert set(log["Carve"]) <= {"none", "baseflow", "depth_law", "stream_level"}
-    assert set(log["Rating_Curve"]) <= {"rated", "no_cross_section", "reach_dropped", "edge", "no_curve"}
+    assert set(log["Carve"].dropna()) <= {"none", "baseflow", "depth_law", "stream_level"}
+    np.testing.assert_array_equal(log["Carve"].isna(), log["Rating_Curve"] == "in_larger_river")
+    assert set(log["Rating_Curve"]) <= {"rated", "in_larger_river", "no_cross_section", "reach_dropped", "edge", "no_curve"}
     assert (log["QA"].fillna("") == [qa_names(flag) for flag in log["QA_Flag"]]).all()
 
 

@@ -34,7 +34,13 @@ import numpy as np
 from numba import njit
 
 from arc.portable import exp
-from arc.xsection.sampling import _interpolate, _interpolate_classes
+from arc.xsection.sampling import (
+    BLOCK,
+    OFF_RASTER_ELEVATION,
+    _interpolate_classes,
+    on_raster,
+    sample_line,
+)
 from arc.xsection.stream_path import along_stream_stations, is_stream_cell
 from arc.xsection.xsection import Profile
 
@@ -209,6 +215,7 @@ def fill_other_water(elevations: np.ndarray, wet: np.ndarray) -> np.ndarray:
     the dry ground either side of it (the line's far side alone, where it starts at the bank): where the river winds
     back on itself the lines cross its other bends, whose flow, below their banks, is the channel's flow again,
     counted once already; and the water in lakes and other streams isn't the river's flowing down the valley either.
+    A wall (off the raster, or without data) is no ground: water that runs into one isn't filled to it.
     The stream cell, in the middle, is never water here."""
     z = np.array(elevations, dtype=np.float64)
     wet = np.asarray(wet, dtype=np.bool_)
@@ -236,7 +243,7 @@ def _fill_side(z, wet, step, centre, count):
         lip = np.inf  # the ground either side, but not the stream cell's
         if start > 1:
             lip = z[h + step * (start - 1)]
-        if k <= count:
+        if k <= count and z[h + step * k] < OFF_RASTER_ELEVATION:
             lip = min(lip, z[h + step * k])
         if lip < np.inf:
             for j in range(start, k):
@@ -248,10 +255,7 @@ def ray_values(raster, x0, y0, cos, sin, spacing, count, dx, dy):
     """A raster's values at count ordinates spacing metres apart along a line from column x0, row y0 (not counting
     it) in the direction (cos, sin), interpolated as arc.xsection.sampling samples a cross section."""
     values = np.empty(count)
-    for k in range(1, count + 1):
-        distance = spacing * k
-        values[k - 1] = _interpolate(raster, x0 + cos * distance / dx, y0 + sin * distance / dy)
-
+    sample_line(raster, x0, y0, cos, sin, spacing, 1, dx, dy, values)
     return values
 
 
@@ -270,7 +274,7 @@ def ray_classes(classes, water, lookup, water_value, x0, y0, cos, sin, spacing, 
 def valley_lines(dem, mannings_n, lines, spacing, halves, dx, dy, centre, centre_n, stream_starts, stream_cols,
                  water_mask, known):
     """The overbanks' ground and Manning's n as Valley holds them, from the two lines out from a cross section's
-    banks, `halves` ordinates long (the left's, the right's), and how many the left has: lines[0] the left and
+    banks, at least `halves` ordinates long (the left's, the right's), and how many the left has: lines[0] the left and
     lines[1] the right, each (x0, y0, cos, sin) as ray_values takes them. The ground is ray_values' with the water the
     lines cross filled (fill_other_water) and the n the Manning's n raster's (arc.pipeline.ManningsN), with the stream
     cell's ground centre and n centre_n in the middle. The water is where the cell nearest an ordinate is a stream cell
@@ -278,43 +282,59 @@ def valley_lines(dem, mannings_n, lines, spacing, halves, dx, dy, centre, centre
     stream cell alone. `known` holds each line's ground sampled already, from its first ordinate out (ray_reach's),
     which isn't sampled again.
 
-    The shorter line goes on past its own length to the first ordinate that isn't water, as far as the longer at
-    most: water a line ends in is filled to its inner lip alone, where on a longer line the lip beyond may be lower.
-    Ending on dry ground, the shorter line is the start of the line as long as the longer, bit for bit."""
-    limit = max(halves[0], halves[1])  # the stream cell's place, as long as each other
-    size = 2 * limit + 1
+    A line that ends in water goes on past its own length to the first ordinate that isn't: water it ends in would be
+    filled to its inner lip alone, where on a longer line the lip beyond may be lower. Ending on dry ground, each line
+    is the start of any longer one, bit for bit, so that how far the lines are sampled changes nothing below the ground
+    they end at."""
+    nrows, ncols = dem.shape
+    counts = np.zeros(2, np.int64)
+    for side in range(2):
+        k = halves[side]
+        while k > 0 and _is_wet(lines[side], k, spacing, dx, dy, nrows, ncols, stream_starts, stream_cols, water_mask):
+            k += 1
+        counts[side] = k
+
+    left = counts[0]
+    size = left + 1 + counts[1]
     z, n = np.empty(size), np.empty(size)
     wet = np.zeros(size, np.bool_)
-    nrows, ncols = dem.shape
-    z[limit], n[limit] = centre, centre_n
-    counts = np.zeros(2, np.int64)
+    z[left], n[left] = centre, centre_n
     for side in range(2):
         x0, y0, cos, sin = lines[side]
         step = 1 if side else -1
-        ground = known[side]
-        k = 0
-        while k < limit and (k < halves[side] or wet[limit + step * k]):
-            k += 1
-            distance = spacing * k
-            x, y = x0 + cos * distance / dx, y0 + sin * distance / dy
-            i = limit + step * k
-            z[i] = ground[k - 1] if k <= ground.size else _interpolate(dem, x, y)
-            n[i] = _interpolate(mannings_n, x, y)
-            r, c = np.rint(y), np.rint(x)
-            if 0 <= r < nrows and 0 <= c < ncols:
-                wet[i] = is_stream_cell(stream_starts, stream_cols, int(r), int(c))
-                if water_mask is not None:
-                    wet[i] = wet[i] or water_mask[int(r), int(c)] > 0
+        sampled = min(known[side].size, counts[side])
+        for k in range(1, sampled + 1):
+            z[left + step * k] = known[side][k - 1]
 
-        counts[side] = k
+        # The left line's ordinates run in from its far end: sampled as the other way along the line, from -k
+        if side:
+            sample_line(dem, x0, y0, cos, sin, spacing, sampled + 1, dx, dy, z[left + sampled + 1:])
+            sample_line(mannings_n, x0, y0, cos, sin, spacing, 1, dx, dy, n[left + 1:])
+        else:
+            sample_line(dem, x0, y0, -cos, -sin, spacing, -left, dx, dy, z[:left - sampled])
+            sample_line(mannings_n, x0, y0, -cos, -sin, spacing, -left, dx, dy, n[:left])
 
-    _fill_side(z, wet, -1, limit, counts[0])
-    _fill_side(z, wet, 1, limit, counts[1])
-    if counts[0] == limit and counts[1] == limit:
-        return z, n, limit
+        for k in range(1, counts[side] + 1):
+            wet[left + step * k] = _is_wet(lines[side], k, spacing, dx, dy, nrows, ncols, stream_starts, stream_cols,
+                                           water_mask)
 
-    first, end = limit - counts[0], limit + counts[1] + 1
-    return z[first:end].copy(), n[first:end].copy(), counts[0]
+        _fill_side(z, wet, step, left, counts[side])
+
+    return z, n, left
+
+
+@njit(cache=True, error_model="numpy")
+def _is_wet(line, k, spacing, dx, dy, nrows, ncols, stream_starts, stream_cols, water_mask):
+    """Whether the cell nearest a line's ordinate k is water (valley_lines)."""
+    x0, y0, cos, sin = line
+    distance = spacing * k
+    r, c = np.rint(y0 + sin * distance / dy), np.rint(x0 + cos * distance / dx)
+    if not (0 <= r < nrows and 0 <= c < ncols):
+        return False
+    if water_mask is not None:  # noqa: SIM102 (apart, so that compiling without a mask drops the branch)
+        if water_mask[int(r), int(c)] > 0:
+            return True
+    return is_stream_cell(stream_starts, stream_cols, int(r), int(c))
 
 
 @njit(cache=True, error_model="numpy")
@@ -326,18 +346,20 @@ def ray_reach(raster, x0, y0, cos, sin, spacing, dx, dy, level):
     edge = _steps_off(x0, cos * spacing / dx, cols) if cos * spacing / dx != 0.0 else 1 << 62
     edge = min(edge, _steps_off(y0, sin * spacing / dy, rows) if sin * spacing / dy != 0.0 else 1 << 62)
     # The first ordinate off the raster, as _interpolate tells it, which rounding can put a step either side
-    while edge > 1 and not _on_raster(x0, y0, cos, sin, spacing, edge - 1, dx, dy, rows, cols):
+    while edge > 1 and not on_raster(x0, y0, cos, sin, spacing, edge - 1, dx, dy, rows, cols):
         edge -= 1
 
-    while _on_raster(x0, y0, cos, sin, spacing, edge, dx, dy, rows, cols):
+    while on_raster(x0, y0, cos, sin, spacing, edge, dx, dy, rows, cols):
         edge += 1
 
     values = np.empty(max(edge - 1, 0))
-    for k in range(1, edge):
-        distance = spacing * k
-        values[k - 1] = _interpolate(raster, x0 + cos * distance / dx, y0 + sin * distance / dy)
-        if values[k - 1] > level:
-            return k, edge, values[:k]
+    for start in range(0, values.size, BLOCK):
+        block = values[start:start + BLOCK]
+        sample_line(raster, x0, y0, cos, sin, spacing, start + 1, dx, dy, block)
+        for i in range(block.size):
+            if block[i] > level:
+                k = start + i + 1
+                return k, edge, values[:k]
 
     return edge, edge, values
 
@@ -373,13 +395,6 @@ def _steps_off(start, step, size):
     """How many steps of `step` from `start` it takes to leave [0, size - 1]."""
     room = (size - 1 - start) / step if step > 0.0 else start / -step
     return max(math.floor(room) + 1, 1)
-
-
-@njit(cache=True, error_model="numpy")
-def _on_raster(x0, y0, cos, sin, spacing, k, dx, dy, rows, cols):
-    distance = spacing * k
-    x, y = x0 + cos * distance / dx, y0 + sin * distance / dy
-    return 0.0 <= x <= cols - 1 and 0.0 <= y <= rows - 1
 
 
 def splice(profile: Profile, left_bank: float, right_bank: float, valley: Valley) -> Profile:

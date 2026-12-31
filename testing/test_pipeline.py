@@ -1092,7 +1092,7 @@ def test_a_reach_without_banks_of_its_own_takes_the_site_s_bank_height(tmp_path:
     """On the plateau no bank stands above the stream, so its reach takes the site's bank height, from the channel's
     reaches, and stays in the bathymetry and the rating curves. With bank elevations its channel, which has no banks
     to give it a width, is carved a cell wide up to that height, above the plateau, so its water spills from the
-    channel at its brim, and the rating curves fail their check on the discharge there. (Its baseflow is below
+    channel at its brim, where the rating curves end, far below the maximum flow. (Its baseflow is below
     Bathy_Bankless_Max_Baseflow's default, which would carve it to the plateau instead: off here.)"""
     inputs = {**with_max_flows_above_bankfull(write_channel_and_plateau(tmp_path)),
               "BATHY_Out_File": str(tmp_path / "bathy.tif"), "Bathy_Use_Banks": use_banks,
@@ -1105,7 +1105,8 @@ def test_a_reach_without_banks_of_its_own_takes_the_site_s_bank_height(tmp_path:
     heights = [results.sections[k].bank_elevation - (BED + 10.0) for k in plateau]
     np.testing.assert_allclose(heights, heights[0])
     assert heights[0] > 0.0
-    assert np.isnan(results.curves.increments[plateau]).all() == use_banks
+    assert np.isfinite(results.curves.increments[plateau]).all()
+    assert (results.curves.increments[plateau, -1, Q] < 0.5 * 15.0).all() == use_banks
     assert used[ROWS + CENTER_ROW, 20:100].all()
     assert used[CENTER_ROW, 20:220].all()
 
@@ -1320,7 +1321,8 @@ def write_manual_sections(folder: Path, inputs: dict, cols: list[int]) -> dict:
                         "XS2_Row": json_list(north), "XS2_Col": json_list(np.full(north.size, col)),
                         "Source_Stream_ID": 11 if col < 120 else 12})
     pd.DataFrame(records).to_csv(folder / "manual.tsv", sep="\t", index=False)
-    pd.DataFrame({"COMID": [1001 + k for k in range(len(cols))], "qbf": 2.0,
+    pd.DataFrame({"COMID": [1001 + k for k in range(len(cols))],
+                  "qbf": [BASEFLOW[11 if c < 120 else 12] for c in cols],
                   "qmax": [Q_MAX[11 if c < 120 else 12] for c in cols]}).to_csv(folder / "manual_flows.csv", index=False)
     return {**inputs, "Manual_Cross_Sections_File": str(folder / "manual.tsv"),
             "Flow_File": str(folder / "manual_flows.csv"), "Print_VDT_Database": str(folder / "manual_vdt.csv")}

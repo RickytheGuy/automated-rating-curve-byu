@@ -138,6 +138,16 @@ def test_water_along_the_lines_is_filled_to_its_lip() -> None:
                                            102.0, 103.0])
 
 
+def test_water_that_runs_off_the_raster_is_not_filled_to_the_wall() -> None:
+    """The Mississippi's own water ran from its bank to a tile's edge, and was filled to the wall beyond it: the river
+    stood 66 m deep between its banks there, and the check for water at the edge took the wall for ground."""
+    elevations = np.array([9999.0, 5.0, 4.0, 3.0, 6.0, 0.0, 5.0, 8.0, 5.0, 4.0, 9999.0])
+    wet = np.array([0, 1, 1, 1, 1, 0, 1, 0, 1, 1, 0], bool)  # the stream cell's at 5
+
+    np.testing.assert_array_equal(fill_other_water(elevations, wet),
+                                  [9999.0, 5.0, 4.0, 3.0, 6.0, 0.0, 8.0, 8.0, 8.0, 8.0, 9999.0])
+
+
 def test_a_straight_line_s_valley_is_the_line() -> None:
     """Along a straight line the valley is the line, and the sinuosity 1, up to the reach's ends; another reach's
     cells don't count, and a reach too short for a line has none."""
@@ -302,6 +312,28 @@ def test_a_shorter_line_goes_on_to_the_end_of_the_water_at_its_end() -> None:
     np.testing.assert_array_equal(z, z_even[centre - left:])
     np.testing.assert_array_equal(n, n_even[centre - left:])
     assert z[left - 2] == 0.6
+
+
+def test_both_lines_end_on_dry_ground_whichever_is_longer() -> None:
+    """The longer line goes on past water at its end too, so that how far the lines are sampled changes nothing below
+    the ground they end at: sampled to 3 ordinates or to 10, the water from ordinate 2 to 6 is filled to the 0.6 beyond
+    it. Water off the raster's edge has no lip beyond it, and is filled to the one before."""
+    dem = np.ones((5, 40))
+    dem[2, 13:18] = 0.5
+    dem[2, 12] = 0.6
+    water = np.zeros((5, 40), np.uint8)
+    water[2, 13:18] = 1
+    water[2, 36:] = 1
+    dem[2, 36:] = 0.2
+    lines = ((19.0, 2.0, -1.0, 0.0), (21.0, 2.0, 1.0, 0.0))
+    known = (np.empty(0), np.empty(0))
+    sampled = [valley_lines(dem, np.full(dem.shape, N), lines, 1.0, halves, 1.0, 1.0, 0.0, N, np.zeros(6, np.int64),
+                            np.empty(0, np.int64), water, known) for halves in ((3, 2), (3, 3), (10, 10), (10, 17))]
+    for z, _, left in sampled:
+        assert left >= 7
+        assert (z[left - 7:left - 1] == 0.6).all() and z[left - 1] == 1.0
+    z, _, left = sampled[-1]
+    assert (z[left + 15:left + 19] == 1.0).all() and z.size == left + 20
 
 
 @pytest.mark.parametrize("half, uneven", [(-1, False), (-1, True), (4, False), (4, True), (500, False)])

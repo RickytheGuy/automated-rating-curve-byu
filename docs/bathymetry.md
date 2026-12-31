@@ -36,9 +36,15 @@ sets the depth, and the mode and the flow have to go together.
 
 The depth is worked out on the carved cross section by the rating curves' own hydraulics: the same Manning's n,
 varying with depth as `Depth_Varying_N` says, and the same `slope_adjustment_factor`. So whatever those settings, the
-rating curve carries `Flow_File_BF` at normal depth exactly at the level. Depth-varying n is rougher in shallow water,
+rating curve carries `Flow_File_BF` at normal depth exactly at the level. Without `Bathy_Use_Banks`, that level is the
+stream cell's elevation, or that of the ground just past the channel's banks (or a side thread's) where it is lower: a
+stream cell can stand above the ground beside it, as where its line runs along a slope, and water at its level would run
+off over that. Depth-varying n is rougher in shallow water,
 so with it a channel is carved about a tenth deeper than with a constant n (the default). The standard step holds the
 water only at cross sections whose depth came from `Flow_File_BF`, not from the drainage-area depth law (see [Keeping the baseflow in its banks](standard_step.md#keeping-the-baseflow-in-its-banks)).
+The level is at most 5 m (`MAX_LEVEL_DROP`) below the stream cell. A side thread whose ground is lower than that is another
+river's and is left out. A channel whose banks lie that far down a hillside takes the width its drainage area says. A
+cell where even that doesn't hold the baseflow has no rating curve.
 
 The figures show a river whose channel is known, which `testing/test_bathymetry_modes.py` runs ARC. Given the flow that 
 goes with its level, each mode carves the true channel, with a water mask or without:
@@ -80,13 +86,18 @@ between the cross section's points (two cells); see below for narrower ones.
 
 **The water level** is the DEM's water's surface: the stream cell's elevation, except where it is burned below the
 water. Where the water mask's (or the land cover's) water next to the stream cell is flat, two cells or more within
-0.1 m of each other on a side, the level is their median. A cell half water and half bank at the water's edge stands
-above the water, and the floodplain a mask that spills onto it higher still, so neither raises the level.
+0.1 m of each other on a side, the level is their median. Where the stream line is burned slantwise to the cross
+section, the cell beside the stream cell is burned too, and the flat water is looked for next to that. A cell half water
+and half bank at the water's edge stands above the water, and the floodplain a mask that spills onto it higher still, so
+neither raises the level.
 
 **Without `Bathy_Use_Banks`: the DEM's water's edge.** The DEM shows the water, so the banks are where the water meets
 the land: half way between the last cell out from the stream cell no more than 0.1 m above the water level and the first
 cell above it, so that n cells of water make a channel n cells wide, and the first cell of land stays outside the
-channel and keeps its elevation. The width-to-depth ratio isn't used: it finds the bank tops, and carving below the
+channel and keeps its elevation. Higher ground the water mask has as water isn't the water's edge where the DEM's water
+goes on past it, two cells or more within 0.1 m of the level: it is a bar in the river, or a few cells the DEM didn't
+flatten, and a river that stopped there was carved deep enough to carry its whole flow beside it. An island the mask
+leaves out is the edge. The width-to-depth ratio isn't used: it finds the bank tops, and carving below the
 water as wide as them lowers the bank faces. A water mask only stops the DEM's water running more than two cells past
 the mask's edge, as it does across a floodplain at the water's level; a mask wider than the DEM's water doesn't widen
 the channel. The carve stops at the water's edge, but the channel doesn't: the
@@ -157,7 +168,8 @@ If none of them finds a channel:
    wider than the distance between the cross section's points, about a cell, the channel is that wide, even if that's
    narrower than a cell.
 
-Otherwise the channel takes its reach's median width (step 2), or failing that, the width power law's width, or one
+Such a channel still takes its reach's median width (step 2) where that is 150 m or less. Any other
+channel takes its reach's median width, or failing that, the width power law's width, or one
 cell. The width power law comes last so that it doesn't override the banks the water and the DEM show. The limit is one cell at any resolution.
 
 The methods find different things. A water mask, the land cover and the DEM's water find the water's edge; the
@@ -168,6 +180,20 @@ rivers: the water mask can stop short on a channel's flat bed, or the land cover
 ![Cross sections of the Karnali and of Salt Lake City where the methods find different banks](images/bank_methods_sites.svg)
 
 A cross section without banks is all channel to the hydraulics, without bathymetry.
+
+#### Where a creek runs into a larger river
+
+A stream network's lines may show a tributary running on to the middle of the larger river they flow into, to show 
+that they join it. Over that last
+stretch of the tributary, the water and the channel are the main river's, so a tributary stream cell there gets no cross section,  no carved channel, no rating curve and no row in the VDT database. It gets flagged with the `IN_LARGER_RIVER` flag in the
+[decision log](outputs.md). This specifically occurs when the tributary lies between the banks of a river with more than twice its reach's maximum
+flow, on ground no more than 0.1 m above the river's lower bank, or further down its reach from such a cell and as low.
+
+- It needs the stream network (`StrmShp_File`, with `reach_id` and `downstream_reach_id`) and the flows.
+- With the standard step, the creek starts from the river's water, as before. A reach that lies in the river all along
+  has no rating curves, and those above it start from the river's water in its place.
+- Curve2Flood's FLDPLN mapper gives a stream cell without a rating curve the depth of its own reach's nearest one, and
+  the river's cells flood from the river.
 
 ### 2. Smooth the banks along each reach
 
@@ -183,7 +209,14 @@ order from upstream to downstream. Then:
   channel narrower than the reach's 25th percentile width or wider than its 75th, or one without banks, gets the
   reach's median width instead. Banks at the water's edge (the water mask's, the land cover's, or the DEM's without
   `Bathy_Use_Banks`) are then kept as they are: the water shows how wide the channel is, where the DEM's bank tops are
-  only an estimate.
+  only an estimate. A channel too narrow to see (step 1, method 4) keeps its width too where the median is more than 5
+  cells. Nor does a lake's width go to the creek that ends in it. Where fewer than half of a reach's cross sections show a
+  width, and their median is over 4 times the width power law's, it is taken for a lake's, and the reach's other cross
+  sections get the power law's width. Without `coefficient_width` and `exponent_width` there is
+  nothing to tell a lake's width by.
+- A channel given its reach's median width stops at the edges of the water that carries the cross section's maximum flow
+  over the DEM's ground: what stands above that isn't the channel's. It is never narrower than its width power law's
+  width, or a cell.
 - The bank elevation follows the stream: it is the water surface, the stream's elevation made never to rise
   downstream, plus a bank height, the 10th percentile of the banks' heights above that water within 500 m along the
   reach. So a few low banks can't pull a whole reach down. With `Bathy_Use_Banks`, the channel is rebuilt below this
@@ -255,8 +288,11 @@ and the [standard step](standard_step.md), which can't follow the dips, carries 
 ARC carves the trapezoid into each cross section, and the rating curves use its exact shape. The carved elevations go
 into the bathymetry raster: the elevations the carve changed, and the centre's. A cross section's centre cell gets its
 own carved bed, even where its neighbours' channels cross it, so the raster there is the bed its rating curve was
-worked out on (two centres on one cell, which the low spot can make, get their mean). Elsewhere, where cross sections
-overlap, a cell gets the mean of their elevations, and a cell left empty with bathymetry in at least four of its eight
+worked out on (two centres on one cell, which the low spot can make, get their mean). Elsewhere, where cross sections overlap, a cell
+gets the mean of their elevations, but only of rivers of like size: a cell in a river's own channel takes nothing, not
+even a centre, from a river with less than half its flow or more than twice it. A river's own channel goes no further to
+each side than the median of its banks' distances within a channel width along it, so that a cross section that happens
+to run up a creek's mouth doesn't deepen the creek. And a cell left empty with bathymetry in at least four of its eight
 neighbours gets their mean. Without `Bathy_Use_Banks`, no cell is above the DEM. A cross section the carve left as it
 was (no baseflow and no drainage-area depth, or a channel already deep enough) burns nothing, and its centre cell takes
 what its neighbours give it.

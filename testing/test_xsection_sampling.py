@@ -3,7 +3,14 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from arc.xsection.sampling import sample_cross_section
+from arc.xsection.sampling import (
+    _interpolate,
+    _ordinates,
+    sample_above,
+    sample_beyond,
+    sample_cross_section,
+    sample_elevations,
+)
 
 # Most tests use 10 m cells and a 100 m cross section centred on cell (50, 50) of a 101 x 101 raster.
 # Ordinates step one cell along whichever axis the section crosses fastest: 10 m along a row or column,
@@ -102,3 +109,38 @@ def test_a_float32_dem_sampled_like_float64_is_its_float64_copy() -> None:
             narrowest_direction(dem64, row, col, direction, length, dx, dy, offsets)
         assert low_spot_cell(dem32, row, col, direction, length, dx, dy, 3, like=like) == \
             low_spot_cell(dem64, row, col, direction, length, dx, dy, 3)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_ordinates_sampled_together_are_those_sampled_one_by_one(dtype) -> None:
+    """A cross section's ordinates are sampled a block at a time, and those an extension adds alone: each is what
+    _interpolate gives there, bit for bit, on the raster, at its edges and off it, on rasters one cell across too."""
+    rng = np.random.default_rng(8)
+    for shape in ((70, 90), (300, 7), (1, 40), (1, 1)):
+        raster = rng.uniform(90.0, 130.0, shape).astype(dtype)
+        for _ in range(150):
+            row, col = int(rng.integers(shape[0])), int(rng.integers(shape[1]))
+            direction = float(rng.choice([0.0, np.pi / 2, rng.uniform(0.0, np.pi)]))
+            where = raster, row, col, direction
+            length, dx, dy = float(rng.choice([3.0, 90.0, 700.0])), 1.0, 1.3
+            cos, sin, spacing, half = _ordinates(direction, length, dx, dy)
+            one_by_one = np.array([_interpolate(raster, col + cos * (spacing * k) / dx, row + sin * (spacing * k) / dy)
+                                   for k in range(-half, half + 1)], dtype)
+            elevations, _ = sample_elevations(*where, length, dx, dy)
+            assert elevations.tobytes() == one_by_one.tobytes()
+            beyond = int(rng.integers(half + 1))
+            left, right = sample_beyond(*where, length, dx, dy, beyond)
+            np.testing.assert_array_equal(left, one_by_one[:half - beyond])
+            np.testing.assert_array_equal(right, one_by_one[half + beyond + 1:])
+
+
+def test_a_cross_section_stops_at_the_lower_height_only_past_its_distance() -> None:
+    """Sampled out to ground 25 m up, or 6 m up from 50 m away on: the bank 7 m up beside the channel isn't enough, the
+    terrace 7 m up at 80 m is."""
+    side = np.zeros(101)
+    side[2:4], side[8:20], side[20:] = 7.0, 7.0, 30.0
+    dem = np.concatenate([side[:0:-1], side])[None, :].repeat(3, axis=0)
+    where = dem, 1, 100, np.pi / 2, 1800.0, CELL, CELL
+    assert sample_above(*where, 25.0)[0].size // 2 == 20
+    assert sample_above(*where, 25.0, None, 6.0, 50.0)[0].size // 2 == 8
+    assert sample_above(*where, 25.0, None, 6.0, 0.0)[0].size // 2 == 2

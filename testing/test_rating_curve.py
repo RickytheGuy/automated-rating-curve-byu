@@ -7,7 +7,7 @@ import pytest
 from scipy.optimize import brentq
 
 from arc.hydraulics import DepthRoughness, discharge, wse_for_discharge
-from arc.rating_curve import WSE, Q, V, max_flow_wse, rating_curve
+from arc.rating_curve import WSE, Q, T, V, max_flow_wse, rating_curve
 from arc.xsection.xsection import XSection
 
 BED = 100.0
@@ -74,22 +74,51 @@ def test_the_slope_factor_and_roughness_reach_the_rating_curve() -> None:
     assert curve.max_wse > rating_curve(xs, 30.0, SLOPE, 8, slope_factor=1.3).max_wse
 
 
-def test_the_first_increment_carries_just_under_the_baseflow() -> None:
-    """At its own water surface, with its velocity that discharge over its area there."""
+@pytest.mark.parametrize("share", [1e-5, 0.5, 1.0, 1.5, 4.0, 9.5])
+def test_the_baseflow_is_one_of_the_increments_at_its_own_water(share: float) -> None:
+    """In place of the last increment below it, or of the first where none is, however small it is. The others stay."""
     xs = trapezoid()
-    plain = rating_curve(xs, 30.0, SLOPE, 10)
-    first = plain.increments[0, Q]
-    area = first / plain.increments[0, V]
+    plain = rating_curve(xs, 30.0, SLOPE, 10).increments
+    baseflow = share * plain[0, Q] if share <= 1.5 else float(np.interp(share, np.arange(1, 11), plain[:, Q]))
 
-    above = rating_curve(xs, 30.0, SLOPE, 10, baseflow=first * 0.5)
-    below = rating_curve(xs, 30.0, SLOPE, 10, baseflow=first * 2.0)
+    increments = rating_curve(xs, 30.0, SLOPE, 10, baseflow=baseflow).increments
+    row = max(int((plain[:, Q] < baseflow).sum()) - 1, 0)
+    assert increments[row, Q] == baseflow
+    assert increments[row, WSE] == pytest.approx(wse_for_discharge(xs, baseflow, SLOPE))
+    assert np.array_equal(np.delete(increments, row, axis=0), np.delete(plain, row, axis=0))
+    assert np.all(np.diff(increments[:, [Q, WSE, T]], axis=0) >= 0.0)
+    again = rating_curve(xs, baseflow, SLOPE, 1).increments[0]  # its velocity, top width and perimeter there
+    np.testing.assert_allclose(increments[row], again, rtol=1e-6)
 
-    assert above.increments[0, Q] == pytest.approx(first * 0.5 - 0.001)
-    assert above.increments[0, V] == pytest.approx(above.increments[0, Q] / area, rel=1e-12)
-    assert np.array_equal(np.delete(above.increments[0], [Q, V]), np.delete(plain.increments[0], [Q, V]))
-    assert np.array_equal(above.increments[1:], plain.increments[1:])
-    assert np.array_equal(below.increments, plain.increments)
-    assert np.array_equal(rating_curve(xs, 30.0, SLOPE, 10, baseflow=0.0005).increments, plain.increments)
+
+def test_the_water_up_to_the_baseflow_is_held_at_the_level_its_channel_was_carved_for() -> None:
+    xs = trapezoid()
+    plain = rating_curve(xs, 30.0, SLOPE, 10).increments
+    baseflow = 0.5 * (plain[3, Q] + plain[4, Q])
+    own = wse_for_discharge(xs, baseflow, SLOPE)
+    for below, held in ((-0.1, own), (0.02, own - 0.02), (own - plain[2, WSE] + 0.01, plain[2, WSE] - 0.01), (math.nan, own)):
+        increments = rating_curve(xs, 30.0, SLOPE, 10, baseflow=baseflow, baseflow_level=own - below).increments
+        assert increments[3, Q] == baseflow
+        assert increments[3, WSE] == pytest.approx(held)
+        np.testing.assert_allclose(increments[:3, WSE], np.minimum(plain[:3, WSE], held))
+        assert np.array_equal(increments[4:], plain[4:])
+
+
+def test_lower_ground_beside_a_dry_stream_cell_leaves_the_baseflow_at_its_level() -> None:
+    """Just above the stream cell, the ground beside it already carries more than the baseflow."""
+    xs = make_section([3.0, -0.5, -0.5, 0.0, 0.5, 1.5, 3.0], spacing=10.0)
+    increments = rating_curve(xs, 30.0, SLOPE, 10, baseflow=0.01).increments
+    assert increments[0, Q] == 0.01
+    assert increments[0, WSE] == pytest.approx(0.0, abs=1e-6)
+    assert increments[0, V] > 0.0 and increments[0, T] > 10.0
+    assert np.all(np.diff(increments[:, WSE]) > 0.0)
+
+
+def test_a_baseflow_at_the_maximum_flow_or_none_leaves_the_increments() -> None:
+    xs = trapezoid()
+    plain = rating_curve(xs, 30.0, SLOPE, 10).increments
+    for baseflow in (0.0, 30.0, 40.0, math.nan):
+        assert np.array_equal(rating_curve(xs, 30.0, SLOPE, 10, baseflow=baseflow).increments, plain)
 
 
 def test_no_flow_or_no_increments_give_a_curve_without_any() -> None:
@@ -110,19 +139,19 @@ def test_a_section_that_can_t_carry_the_flow_has_no_rating_curve() -> None:
     assert rating_curve(make_section([BED]), 30.0, SLOPE, 10) is None  # no width at all
 
 
-def test_a_spill_far_below_the_maximum_flow_isn_t_acceptable() -> None:
-    """Just below the bank top the channel carries less than half the maximum flow, so the cross section gets no
-    rating curve."""
+def test_a_spill_far_below_the_maximum_flow_ends_the_rating_curve_at_the_bank_s_top() -> None:
+    """The water stands at the bank's top from what the channel carries just below it to what it does with the hollow,
+    so the rating curve ends there, however far below the maximum flow."""
     xs = channel_and_hollow()
     below = discharge(xs, SLOPE, wse=102.0)
     above = discharge(xs, SLOPE, wse=102.0 + 1e-9)
     assert above > 3 * below
 
     assert wse_for_discharge(xs, 2.5 * below, SLOPE) == 102.0
-    assert rating_curve(xs, 2.5 * below, SLOPE, 10) is None
-    curve = rating_curve(xs, 1.5 * below, SLOPE, 10)
-    assert curve is not None and curve.max_wse == 102.0
-    assert curve.increments[-1, Q] == pytest.approx(below, rel=1e-12)  # the channel's, just below the spill
+    for flow in (1.5 * below, 2.5 * below):
+        curve = rating_curve(xs, flow, SLOPE, 10)
+        assert curve.valid and curve.max_wse == 102.0
+        assert curve.increments[-1, Q] == pytest.approx(below, rel=1e-12)  # the channel's, just below the spill
 
 
 def test_where_discharge_falls_the_last_increment_is_repeated_or_the_water_raised_a_centimetre() -> None:

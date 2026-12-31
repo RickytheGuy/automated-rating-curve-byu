@@ -75,19 +75,29 @@ sections have.
    Each reach's cross sections are put in order along the stream: by the reaches next to it in the network, by where
    those lie on the stream raster if they have no rating curves, or else by where the reach's line in `StrmShp_File`
    ends (stream lines run downstream). Only a reach with none of these is turned to put its higher end upstream, by
-   the DEM along it, which on flat water can be the wrong way round. The lengths between cross sections are along the
-   stream (see [Stream Slope Methods](stream_slope_methods.md)).
-2. **The flows.** A cross section has N flows, N being `VDT_Database_NumIterations`: one 0.001 m³/s below its
-   baseflow (`Flow_File_BF`), so that the baseflow is one of the flows (see
+   the DEM along it, which on flat water can be the wrong way round. Cells left out in a larger river count here as if
+   they had cross sections: what is left of a creek beside its river can have its upper end the nearer to it. The
+   lengths between cross sections are along the stream (see [Stream Slope Methods](stream_slope_methods.md)).
+2. **The flows.** A cross section has N flows, N being `VDT_Database_NumIterations`: its baseflow
+   (`Flow_File_BF`), however small (see
    [The baseflow as one of the flows](#the-baseflow-as-one-of-the-flows)), and N − 1 shares of its maximum flow
    (`Flow_File_QMax`), (j / (N − 1))<sup>1.5</sup> for j = 1 to N − 1, the last the maximum flow itself. Without a
    baseflow below the maximum flow, all N are shares, (j / N)<sup>1.5</sup>. The shares crowd towards the small flows
    (see [How the flows are spaced](#how-the-flows-are-spaced)). The flow file gives a reach one maximum flow and one
    baseflow, so the flows are the same all along it.
-3. **The start.** An outlet starts from its last cross section's normal depth, or from the water `Outlet_WSE_File`
-   gives for it. A reach flowing into another starts from the water at the first cross section of the reach below, at
-   the same share of that reach's maximum flow, read between its flows (the two reaches' baseflows are different
-   shares of their maximum flows). Where the reaches below have no rating curves (one in a lake, or one
+3. **The start.** A river that ends at the sea starts from the sea's level, `Sea_Level`, at every flow: a reach with
+   none downstream whose line ends within 3 cells of the sea (cells without data), or of ground or water standing within
+   0.1 m of its level, as a bay does that the DEM has as a lake. The sea stands there whatever the river brings, and
+   normal depth, metres deep at a big river's mouth, backed up over the coast. Where its last cross section with a rating
+   curve is farther from the sea, it starts there from normal depth, no higher than the sea risen by the reach's slope over
+   the distance. Any other outlet starts from its last
+   cross section's normal depth, or from the water `Outlet_WSE_File`
+   gives for it (at its reach's point nearest that cross section, within 3 cells, or past its end and as far as the reach's slope falls a
+   metre). A reach flowing into another starts from the water at the first cross section of the reach below, or, if it
+   joins that reach partway down, at the one nearest where they meet, at the same share of that reach's maximum flow, read between its flows (the two reaches' baseflows are different
+   shares of their maximum flows). Past a reach that lies in a larger river's channel all along (see
+   [Bathymetry](bathymetry.md#where-a-creek-runs-into-a-larger-river)), it starts from the water of the river it lies
+   in. Where the reaches below have no rating curves for another reason (one in a lake, or one
    the flow file leaves out), the reach starts as an outlet does, but no higher than the water at the top of the first
    reach further down that has them, risen by the reach's median slope over the straight distance between them:
    normal depth at one cross section, a choke as like as not on flat water, could otherwise stand the whole reach
@@ -193,8 +203,8 @@ error is on the side of a wider flood.
 ### Why the step lifts it
 
 With bathymetry (`BATHY_Out_File`), ARC carves each channel so that its baseflow fills it at normal depth exactly to a
-level: its bank elevation with `Bathy_Use_Banks`, and otherwise its stream cell's elevation, the DEM's water surface
-(see [Water surface or banks](bathymetry.md#water-surface-or-banks)). Each cross section on its own then puts its
+level: its bank elevation with `Bathy_Use_Banks`, and otherwise its stream cell's elevation, the DEM's water surface,
+or the ground's just past its banks where that is lower (see [Water surface or banks](bathymetry.md#water-surface-or-banks)). Each cross section on its own then puts its
 baseflow at that level. Linked, the water needn't stay there. A channel full to its banks loses energy to friction at
 the slope it was carved for, its cell's slope. Where its banks fall more gently than that, the water's surface falls
 faster than they do, so going upstream it rises over them.
@@ -229,8 +239,8 @@ level.
 ### The baseflow as one of the flows
 
 The hold works on the flows the step works out. If the baseflow fell between two of them, Curve2Flood would read its
-water as a line from the held water at the flow below it to the step's water at the flow above, over the banks. So one
-of the flows is 0.001 m³/s below the baseflow, and the baseflow's water is the held water. It is a flow of its own,
+water as a line from the held water at the flow below it to the step's water at the flow above, over the banks. So
+the baseflow is one of the flows, however small, and its water is the held water. It is a flow of its own,
 added to the N − 1 shares of the maximum flow, not one of them moved there.
 
 ### How the flows are spaced

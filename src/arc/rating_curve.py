@@ -13,12 +13,13 @@ Some cross sections need care:
   centimetre at a time, as far as the next increment, for a water surface carrying more than the last increment. If
   there isn't one, the last increment is repeated, so the discharges never fall.
 - Where water spills over a bank into lower ground, the discharge jumps, and the lowest water surface carrying the
-  maximum flow is the bank's top, where the channel carries less. A cross section only gets a rating curve if the
-  discharge at its top is within half of the maximum flow either way, and no increment may carry more than 1% more
-  than that discharge.
-- With a baseflow above 0.001 m^3/s, the discharge of the first increment with its own values (after any whose
-  geometry wasn't valid) is set just below the baseflow if it was at or above it, and its velocity to that discharge
-  over its area. Its top width, water surface and wetted perimeter stay its depth's.
+  maximum flow is the bank's top, where the channel carries less. The rating curve ends there, below the maximum flow:
+  the water stands at the bank's top at every flow from what the channel carries to what it does with the low ground.
+  No increment may carry more than 1% more than the discharge at the top.
+- With a baseflow, the last increment that carries less than it is moved to it, or the first increment if none does:
+  its water is the baseflow's own. Where the bathymetry carved the channel to carry the baseflow at a level, the water
+  up to the baseflow is held at most there, between its banks, as the standard step holds it. Read between two
+  increments either side, the baseflow's water could stand over them.
 """
 from __future__ import annotations
 
@@ -43,8 +44,6 @@ from arc.xsection.xsection import XSection
 
 FIX_UP_STEP = 0.01  # metres: how far at a time to look above an increment whose discharge fell
 DISCHARGE_CAP = 1.01  # an increment's discharge may exceed the discharge at the top by 1%
-ACCEPTABLE = (0.5, 1.5)  # the discharge at the top, as a share of the maximum flow, that gives a rating curve
-BASEFLOW_MARGIN = 0.001  # the first increment's discharge is set this far below the baseflow
 Q, V, T, WSE, P = range(5)
 
 
@@ -83,31 +82,31 @@ def section_hydraulics(stations, elevations, mannings_n, center, left_bank, righ
 def section_hydraulics_at(stations, elevations, mannings_n, center, left_bank, right_bank, levels, k_decay,
                           shallow_factor, deep_factor, connect=None):
     """section_hydraulics at each of the water surface elevations levels, which must ascend, a row each, worked out
-    together (arc.hydraulics._profile_sides): the same numbers, in half the time."""
+    together (arc.hydraulics._profile_sides): the same numbers, in a fraction of the time."""
     m = levels.size
     first = 0
     while first < m and not levels[first] > elevations[center]:
         first += 1  # dry, all zero, as profile_compound_geometry has it
 
-    lo = np.zeros((m, 8))
-    hi = np.zeros((m, 8))
+    lo = np.zeros((8, m))
+    hi = np.zeros((8, m))
     _profile_sides(stations, elevations, mannings_n, center, -1, levels, first, left_bank, k_decay, shallow_factor,
                    deep_factor, lo, connect)
     _profile_sides(stations, elevations, mannings_n, center, 1, levels, first, right_bank, k_decay, shallow_factor,
                    deep_factor, hi, connect)
-    result = np.zeros((m, 6))
+    result = np.zeros((6, m))
     for i in range(first, m):
         # The sides put together as _profile_parts and section_hydraulics put them
-        channel_area = lo[i, 0] + hi[i, 0]
-        channel_k = _conveyance(channel_area, lo[i, 3] + hi[i, 3])
-        result[i, 0] = lo[i, 4] + channel_area + hi[i, 4]
-        result[i, 1] = lo[i, 5] + (lo[i, 1] + hi[i, 1]) + hi[i, 5]
-        result[i, 2] = lo[i, 6] + (lo[i, 2] + hi[i, 2]) + hi[i, 6]
-        result[i, 3] = _conveyance(lo[i, 4], lo[i, 7]) + channel_k + _conveyance(hi[i, 4], hi[i, 7])
-        result[i, 4] = channel_area
-        result[i, 5] = channel_k
+        channel_area = lo[0, i] + hi[0, i]
+        channel_k = _conveyance(channel_area, lo[3, i] + hi[3, i])
+        result[0, i] = lo[4, i] + channel_area + hi[4, i]
+        result[1, i] = lo[5, i] + (lo[1, i] + hi[1, i]) + hi[5, i]
+        result[2, i] = lo[6, i] + (lo[2, i] + hi[2, i]) + hi[6, i]
+        result[3, i] = _conveyance(lo[4, i], lo[7, i]) + channel_k + _conveyance(hi[4, i], hi[7, i])
+        result[4, i] = channel_area
+        result[5, i] = channel_k
 
-    return result
+    return result.T
 
 
 @njit(cache=True, error_model="numpy")
@@ -176,12 +175,13 @@ def max_flow_wse(xs: XSection, q_max: float, slope: float, *, roughness: DepthRo
 
 
 def rating_curve(xs: XSection, q_max: float, slope: float, increments: int, *, baseflow: float = 0.0,
-                 roughness: DepthRoughness | None = None, slope_factor: float = 1.0) -> RatingCurve | None:
+                 baseflow_level: float = math.nan, roughness: DepthRoughness | None = None, slope_factor: float = 1.0) -> RatingCurve | None:
     """A cross section's rating curve up to its maximum flow (see the notes above), or None if it never carries the
-    maximum flow, or the discharge at the top is more than half of it away. A maximum flow that isn't above 0, or no
+    maximum flow. A maximum flow that isn't above 0, or no
     increments, give a curve without any (start -1 and last 0).
 
-    increments is VDT_Database_NumIterations.
+    increments is VDT_Database_NumIterations, and baseflow_level the level the channel was carved to carry the baseflow
+    at, NaN where it wasn't.
     """
     count = max(int(increments), 0)
     out = np.full((count, 5), np.nan)
@@ -198,20 +198,25 @@ def rating_curve(xs: XSection, q_max: float, slope: float, increments: int, *, b
     parameters = _parameters(roughness)
     discharge_scale = math.sqrt(slope) * _check_slope_factor(slope_factor)
     q_top = section_hydraulics(*profile, left, right, wse, *parameters, connect)[3] * discharge_scale
-    if not ACCEPTABLE[0] * q_max <= q_top <= ACCEPTABLE[1] * q_max:
-        return None
-    
     if count == 0:
         return RatingCurve(out, wse, -1, 0)
     
     thalweg = float(profile.elevations[profile.center])
     start, last = _increments(*profile, left, right, *parameters, thalweg, wse, count, discharge_scale, float(q_top), out,
                               connect)
-    if last > start and baseflow > BASEFLOW_MARGIN and out[start, Q] >= baseflow:
-        # Its velocity stays its discharge over its area, the area at its water surface (its discharge over its
-        # velocity before)
-        q = baseflow - BASEFLOW_MARGIN
-        out[start, V] *= q / out[start, Q]
-        out[start, Q] = q
-        
+    if last > start + 1 and 0.0 < baseflow < min(q_max, out[last - 1, Q]):
+        level = wse_for_discharge(xs, baseflow, slope, roughness=roughness, slope_factor=slope_factor)
+        level = min(level, baseflow_level)
+
+        for wet in (level, level + 1e-6):  # at the stream cell's level the hydraulics are dry, whatever is beside it
+            area, perimeter, top_width = section_hydraulics(*profile, left, right, wet, *parameters, connect)[:3]
+            if area > 0.0:
+                break
+
+        if area > 0.0:
+            row = start + max(int(np.searchsorted(out[start:last, Q], baseflow)) - 1, 0)
+            out[start:row, WSE] = np.minimum(out[start:row, WSE], level)
+            out[row, Q], out[row, V], out[row, T], out[row, WSE], out[row, P] = \
+                baseflow, baseflow / area, top_width, level, perimeter
+
     return RatingCurve(out, wse, int(start), int(last))

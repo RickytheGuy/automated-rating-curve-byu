@@ -27,8 +27,9 @@ The steps
    channel is carved between the water's edges (dividing_banks). The water mask (or the land cover's water, with
    FindBanksBasedOnLandCover) gives the water level, holds the DEM's water, and is the banks where neither finds any.
    Where nothing resolves a channel, a single cell as wide as a drainage-area width prior no wider than one ordinate
-   spacing. Then each cross section is trimmed to what the later steps are expected to need (see below), and the
-   water's n goes between the hydraulics' banks.
+   spacing. Then each cross section is trimmed to what the later steps are expected to need (see below). With the
+   stream network, the stream cells that lie in the channel of a larger river, as a creek's last ones do, give up their
+   cross sections (find_larger_rivers). The water's n goes between the hydraulics' banks.
 7. Bathymetry, if BATHY_Out_File is set (arc.bathymetry): each reach's banks and bank elevations smoothed, and the
    bank elevations ramped to meet at each junction on a main stem (unless Bathy_Smooth_Banks is off), each channel's depth found, the depths filled in and the beds smoothed along the network
    (unless Bathy_Smooth_Bed is off, as it is by default with Standard_Step or Bathy_Use_Banks), and the channel carved
@@ -88,6 +89,7 @@ import numpy as np
 import pandas as pd
 import tqdm
 from numba import njit
+from scipy.ndimage import distance_transform_edt
 
 from arc import LOG
 from arc._log import logging_format
@@ -112,15 +114,23 @@ from arc.bathymetry import (
     smooth_bank_elevations,
     smooth_channel_depths,
 )
-from arc.bathymetry.banks import MAX_BANK_HEIGHT, _on_raster_ordinates
-from arc.bathymetry.bed_smoothing import MAX_BED_GRADE, MEDIAN_WINDOW
+from arc.bathymetry.banks import (
+    MAX_BANK_HEIGHT,
+    _on_raster_ordinates,
+    stops_within,
+    with_distances,
+)
+from arc.bathymetry.bed_smoothing import MAX_BED_GRADE, MEDIAN_WINDOW, spike_slopes
+from arc.bathymetry.channel import held_level, lowest_ground, spill_level, thread_level
 from arc.bathymetry.depth import power_law_geometry
-from arc.bathymetry.smoothing import WATER_BANKS, reach_widths
+from arc.bathymetry.larger_rivers import ABOVE_BANK, inside_larger_rivers, own_channels
+from arc.bathymetry.smoothing import WATER_BANKS, WIDEST_CREEK, reach_widths
 from arc.config import Configs
 from arc.hydraulics import (
     DepthRoughness,
     hydraulic_connect,
     hydraulic_profile,
+    top_widths,
     wse_for_discharge,
 )
 from arc.io import Raster, Vector
@@ -144,7 +154,7 @@ from arc.outputs.representative import highest_stage
 from arc.outputs.tables import run_metadata
 from arc.portable import cos_sin
 from arc.rating_curve import WSE, Q, RatingCurve, max_flow_wse, rating_curve
-from arc.standard_step import StepSummary, apply_standard_step
+from arc.standard_step import OUTLET_REACH, StepSummary, apply_standard_step
 from arc.xsection.low_spot import low_spot_cell
 from arc.xsection.orientation import (
     angle_offsets,
@@ -157,6 +167,7 @@ from arc.xsection.sampling import (
     _ordinates,
     ordinates_above,
     sample_above,
+    sample_beyond,
     sample_elevations,
 )
 from arc.xsection.slope import (
@@ -175,7 +186,13 @@ from arc.xsection.stream_path import (
     stream_row_starts,
 )
 from arc.xsection.subcell import reconstruct_all
-from arc.xsection.threads import ThreadFinder, in_threads, outside, reach_out
+from arc.xsection.threads import (
+    THREAD_REACH,
+    ThreadFinder,
+    in_threads,
+    outside,
+    reach_out,
+)
 from arc.xsection.valley import (
     Valley,
     slope_ratio,
@@ -191,15 +208,19 @@ _ALONG_A_ROW = 1e-12  # a cross section whose direction's sine is smaller than t
 _QUARTER_TURN, _THREE_QUARTER_TURNS, _FULL_TURN = math.pi / 2, 1.5 * math.pi, 2.0 * math.pi
 _METADATA_BUT_BASEFLOW = [COMID, ROW, COL, ELEV, SLOPE, XS_ANGLE]
 # How far above the water surface that carries a cell's maximum flow over the DEM's cross section to trim it, which
-# only decides how often a step has to extend it (see trim_level): this much above it, and with the standard step,
-# its table's top over a bed down to TRIM_CARVING below the stream cell
+# only decides how often a step has to extend it (see trim_level)
 TRIM_MARGIN = 3.0  # metres
-TRIM_CARVING = 8.0  # metres
+# A cross section is first sampled out to ground this far above its stream cell on both sides, but no nearer than its
+# threads may be (THREAD_REACH), and as far as MAX_BANK_HEIGHT only where finding its banks looks that far
+# (Resampler.reach_banks): most are trimmed well short of that
+FIRST_SAMPLE_HEIGHT = 6.0  # metres
+VALLEY_MARGIN = 0.5  # metres: how far past the water a step works at a valley's overbanks are extended to reach above
 TRIM_SAMPLE_START = 64  # ordinates either side of the centre: the Manning's n sampled first for trim_wse
 # A trimmed cross section with at least this many ordinates lets its ordinates' cells go until a step asks for them
 # (Section.forget_cells): a flat tile's cross sections, thousands of ordinates long, held gigabytes of them, while
 # working a short one's out again costs more time than its few bytes are worth
 FORGET_CELLS_FROM = 256
+_NO_WATER = np.empty(0)
 
 
 # --- What a run works with ------------------------------------------------------------------------------------------
@@ -298,8 +319,9 @@ class Section:
     # the cross section's own (XSection.threads) are their parts beyond its channel's banks
     threads: np.ndarray | None = None
     bank_elevation: float = math.nan  # the smoothed bank elevation, with bathymetry
-    # The water surface its channel was carved to carry the baseflow at (its bank elevation with Bathy_Use_Banks, its
-    # stream cell's otherwise), where bathymetry carved it for the baseflow; the standard step holds the baseflow there
+    # The water surface its channel was carved to carry the baseflow at (its bank elevation with Bathy_Use_Banks, and
+    # otherwise its stream cell's or, where that is lower, the ground's just past its banks: held_level), where
+    # bathymetry carved it for the baseflow; the standard step holds the baseflow there
     baseflow_level: float = math.nan
     usable: bool = True  # False once the bathymetry drops its reach
     manual: bool = False
@@ -309,6 +331,9 @@ class Section:
     carve: str = ""
     carve_depth: float = math.nan
     dropped_at_edge: bool = False  # its rating curve dropped by Drop_Edge_Sections
+    # How far its own river's channel goes to its left and right, in metres (arc.bathymetry.larger_rivers.own_channels),
+    # or NaN where that isn't known
+    own_channel: tuple[float, float] = (math.nan, math.nan)
     length: float = math.nan  # the length it's sampled to, which grows as steps extend it
     full_half: int = 0  # how many ordinates either side of its centre it has out to the raster's edge (0 if manual)
     cell_size: tuple[float, float] | None = None  # the raster's dx and dy, which its ordinates' cells are worked out by
@@ -397,6 +422,8 @@ class Results:
         What the standard step did, with Standard_Step.
     qa_flags : numpy.ndarray or None
         Each cell's QA_Flag (arc.outputs.decisions).
+    in_larger_river : numpy.ndarray or None
+        Which cells lie in a larger river's channel, and so have no cross section (arc.bathymetry.larger_rivers).
     """
     configs: Configs
     cells: Cells
@@ -414,6 +441,7 @@ class Results:
     skipped: Cells | None = None
     step: StepSummary | None = None
     qa_flags: np.ndarray | None = None
+    in_larger_river: np.ndarray | None = None
 
 
 # --- 1. Inputs --------------------------------------------------------------------------------------------------------
@@ -1105,9 +1133,10 @@ def sample_section(configs: Configs, grid: Grid, row: int, col: int, offsets: np
                    whole: bool = False, reach_cells=None) -> Section | None:
     """A stream cell's cross section, with its elevations but not yet its roughness: centred on the low spot and turned
     to where the channel is narrowest, and out on each side to the first ground more than MAX_BANK_HEIGHT above its
-    centre, or with whole, to the raster's edge on both sides. None if its centre has no data. reach_cells are the
-    rows and columns of its reach's stream cells (stream_cells_by_reach), which the stream's direction is taken from,
-    or without them, grid.streams, which a grid from read_grid doesn't hold (it keeps only the stream cells)."""
+    centre, or past its threads' reach, FIRST_SAMPLE_HEIGHT; or with whole, to the raster's edge on both sides. None if
+    its centre has no data. reach_cells are the rows and columns of its reach's stream cells (stream_cells_by_reach),
+    which the stream's direction is taken from, or without them, grid.streams, which a grid from read_grid doesn't hold
+    (it keeps only the stream cells)."""
     if reach_cells is None:
         direction = stream_direction(grid.streams, row, col, configs.gen_dir_dist, grid.dx, grid.dy)
     else:
@@ -1120,14 +1149,14 @@ def sample_section(configs: Configs, grid: Grid, row: int, col: int, offsets: np
     length = reach_length(grid, row, col)
     direction = narrowest_direction(grid.dem, row, col, direction, length, grid.dx, grid.dy, offsets, like=ELEVATIONS)
     cos, sin, spacing, full_half = _ordinates(direction, length, grid.dx, grid.dy)
-    # Out to the first ground more than MAX_BANK_HEIGHT above the centre on each side, as far as finding banks looks,
-    # or with whole, to the raster's edge
+    # Out to the first ground more than MAX_BANK_HEIGHT above the centre on each side, as far as finding banks can look,
+    # or FIRST_SAMPLE_HEIGHT, as far as it mostly does; or with whole, to the raster's edge
     if whole:
         length = _length_for(max(full_half, 1), spacing)
         elevations, spacing = sample_elevations(grid.dem, row, col, direction, length, grid.dx, grid.dy, ELEVATIONS)
     else:
         elevations, spacing = sample_above(grid.dem, row, col, direction, length, grid.dx, grid.dy, MAX_BANK_HEIGHT,
-                                           ELEVATIONS)
+                                           ELEVATIONS, FIRST_SAMPLE_HEIGHT, THREAD_REACH)
         length = _length_for(elevations.size // 2, spacing)
 
     center = elevations.size // 2
@@ -1146,11 +1175,24 @@ def reaches_its_banks(along: np.ndarray | None, water_value) -> bool:
     if along is None:
         return True
     
+    return bool(_water_ends(along, float(water_value)))
+
+
+@njit(cache=True, error_model="numpy")
+def _water_ends(along, water_value):
+    """reaches_its_banks for a cross section's water raster."""
     center = along.size // 2
     if along[center] != water_value:
         return True
-    
-    return bool((along[:center] != water_value).any() and (along[center + 1:] != water_value).any())
+
+    for step in (-1, 1):
+        j = center + step
+        while 0 <= j < along.size and along[j] == water_value:
+            j += step
+        if not 0 <= j < along.size:
+            return False
+
+    return True
 
 
 def banks_at(configs: Configs) -> str:
@@ -1224,7 +1266,8 @@ def bank_ceiling(configs: Configs, section: Section, grid: Grid, mannings_n: Man
             wse = sampled_trim_wse(configs, section, grid, mannings_n, max_flow, slope, roughness)
 
         elevations = section.xs.elevations
-        if not math.isfinite(wse) or resampler is None or not resampler.reach_above(section, wse + TRIM_MARGIN):
+        if not math.isfinite(wse) or resampler is None or \
+                not resampler.reach_above(section, wse + max(TRIM_MARGIN, 0.0)):
             break
 
     return wse - thalweg, (elevations, wse)
@@ -1308,14 +1351,12 @@ def sample_roughness(section: Section, grid: Grid, mannings_n: ManningsN) -> Non
 def trim_level(configs: Configs, section: Section, wse: float) -> float:
     """The highest water surface the later steps are expected to work at on a cross section, its banks and Manning's
     n as found: TRIM_MARGIN above the water that carries its maximum flow over the DEM's cross section (wse, from
-    trim_wse), and with the standard step, above its table's top over a bed TRIM_CARVING below the stream cell; or, for
-    representative cross sections, their highest stage. Without either, the stream cell's elevation."""
+    trim_wse); or, for representative cross sections, their highest stage. Without either, the stream cell's
+    elevation."""
     xs = section.xs
     thalweg = float(xs.elevations[xs.elevations.size // 2])
     level = highest_stage(thalweg) if configs.build_representative_cross_section else thalweg
     if math.isfinite(wse):
-        if configs.standard_step:
-            wse += max(3.0, 0.5 * (wse - thalweg + TRIM_CARVING))  # as HydraulicTable reaches above the top
         level = max(level, wse + TRIM_MARGIN)
 
     return level
@@ -1407,14 +1448,17 @@ def _ordinates_for(distance: float, spacing: float) -> int:
 
 
 def trim_section(section: Section, level: float, widths=()) -> None:
-    """Keep only a cross section's ordinates out to the first above level on each side, and enough for its banks and
-    for channels these widths (any of them on one side). Its Manning's n isn't sampled yet."""
+    """Keep only a cross section's ordinates out to the first above level on each side, and enough for its banks, its
+    bank tops too, which the hydraulics may divide it at (dividing_banks), and for channels these widths (any of them
+    on one side). Its Manning's n isn't sampled yet."""
     xs = section.xs
     center, spacing = xs.elevations.size // 2, float(xs.ordinate_distance)
     # Beyond its threads, whose water spreads out from them too
     left, right = (math.ceil(distance / spacing) for distance in reach_out(xs.threads))
     half = max(_ordinates_to(xs.elevations, -1, level, left), _ordinates_to(xs.elevations, 1, level, right),
-               *(_ordinates_for(distance, spacing) for distance in (section.banks.left, section.banks.right, *widths)))
+               *(_ordinates_for(distance, spacing) for banks in (section.banks, section.bank_tops)
+                 if banks is not None for distance in (banks.left, banks.right)),
+               *(_ordinates_for(distance, spacing) for distance in widths))
     if half >= center:
         return
     
@@ -1500,13 +1544,13 @@ class Resampler:
         
         spacing = float(xs.ordinate_distance)
         length = _length_for(half, spacing)
-        z, _ = sample_elevations(grid.dem, section.row, section.col, section.direction, length, grid.dx, grid.dy, ELEVATIONS)
+        where = section.row, section.col, section.direction, length, grid.dx, grid.dy, old, ELEVATIONS
+        z_left, z_right = sample_beyond(grid.dem, *where)
         added = half - old
-        xs.elevations = np.concatenate([z[:added], xs.elevations, z[-added:]])
-        n = None
+        xs.elevations = np.concatenate([z_left, xs.elevations, z_right])
         if xs.mannings_n.size:
-            n = self.mannings_n.sample(section.row, section.col, section.direction, length, grid.dx, grid.dy)
-            xs.mannings_n = np.concatenate([n[:added], xs.mannings_n, n[-added:]])
+            n_left, n_right = sample_beyond(self.mannings_n.values, *where)
+            xs.mannings_n = np.concatenate([n_left, xs.mannings_n, n_right])
 
         if section.kept_rows is not None:
             section.keep_cells(*ordinate_cells(section.row, section.col, section.direction, length, grid.dx, grid.dy))
@@ -1514,11 +1558,24 @@ class Resampler:
             # A carved channel's profile: the ground beyond its banks is the ordinates
             p = xs.profile
             stations = np.concatenate([np.arange(-half, -old) * spacing, p.stations, np.arange(old + 1, half + 1) * spacing])
-            xs.profile = Profile(stations, np.concatenate([z[:added], p.elevations, z[-added:]]),
-                                 np.concatenate([n[:added], p.mannings_n, n[-added:]]), p.center + added)
+            xs.profile = Profile(stations, np.concatenate([z_left, p.elevations, z_right]),
+                                 np.concatenate([n_left, p.mannings_n, n_right]), p.center + added)
             
         section.length = length
         return True
+
+    def reach_banks(self, section: Section, ceiling: float, along: np.ndarray | None, water_value) -> bool:
+        """Extend a cross section as far as MAX_BANK_HEIGHT above its stream cell unless finding its banks, with this
+        ceiling and the water's end along it (reaches_its_banks), stops short of its ends as it is, and say whether it
+        grew."""
+        xs, grid = section.xs, self.grid
+        if section.manual or stops_within(xs.elevations, _NO_WATER if along is None else along,
+                                          math.nan if along is None else float(water_value), float(ceiling)):
+            return False
+
+        return self.extend(section, ordinates_above(
+            grid.dem, section.row, section.col, section.direction,
+            _length_for(section.full_half, float(xs.ordinate_distance)), grid.dx, grid.dy, MAX_BANK_HEIGHT, ELEVATIONS))
 
     def reach_above(self, section: Section, level: float) -> bool:
         """Extend a cross section, doubling it, until it reaches above a water surface (reaches_above), or is as
@@ -1527,9 +1584,15 @@ class Resampler:
         while not reaches_above(section, level):
             valley = section.xs.valley
             if valley is not None:
-                # The overbanks are the lines square to the valley (arc.xsection.valley): it's they that grow, the
-                # shorter first out to the longer (Valley.left)
-                if not self.extend_valley(section, valley.half if not valley.even else 2 * valley.half):
+                # The overbanks are the lines square to the valley (arc.xsection.valley): it's they that grow, straight
+                # out to ground above the water, and where that isn't enough, the shorter out to the longer
+                # (Valley.left) and then both
+                longer = valley if grew else \
+                    sample_valley(self.grid, self.mannings_n, section, valley.direction, valley.sinuosity,
+                                  valley.slope_ratio, uneven=True, level=level + VALLEY_MARGIN)
+                if longer.elevations.size > valley.elevations.size:
+                    section.xs.valley = longer
+                elif not self.extend_valley(section, valley.half if not valley.even else 2 * valley.half):
                     break
             elif not self.extend(section, 2 * (section.xs.elevations.size // 2)):
                 break
@@ -1554,25 +1617,99 @@ class Resampler:
         return self.extend(section, _ordinates_for(width, float(section.xs.ordinate_distance)))
 
 
+AT_SEA_LEVEL = 0.1  # m: how near Sea_Level water by a river's end stands that is the sea's (river_mouths)
+SEA_REACH = 3000.0  # m: how far from land the hydraulics have the sea (Sea_Level)
+
+
+# --- The sea (Sea_Level) ----------------------------------------------------------------------------------------------
+
+def with_the_sea(configs: Configs, grid: Grid) -> Grid:
+    """The grid with the DEM the hydraulics see with Sea_Level: the cells without data within SEA_REACH metres of
+    land at the sea's level, and walls beyond. The same grid without Sea_Level, or without such cells."""
+    if configs.sea_level is None:
+        return grid
+
+    walls = grid.dem >= OFF_RASTER_ELEVATION
+    if not walls.any() or walls.all():
+        return grid
+
+    sea = walls & (distance_transform_edt(walls, sampling=(grid.dy, grid.dx)) <= SEA_REACH)
+    dem = grid.dem.copy()
+    dem[sea] = configs.sea_level
+    return grid._replace(dem=dem)
+
+
+def river_mouths(configs: Configs, grid: Grid, network, ends: dict[int, tuple[int, int]] | None
+                 ) -> dict[int, tuple[int, int]]:
+    """The reaches that end at the sea, and the cell (row, col) each one's line ends at (of `ends`, line_outlets'):
+    those with none downstream whose line ends within OUTLET_REACH cells of a cell without data, which is the sea with
+    Sea_Level, or of one standing at Sea_Level (AT_SEA_LEVEL), as a bay does that the DEM has as a lake. Not one that
+    ends by the raster's edge, where it may go on, nor in a basin below the sea, whose water stands at its own level.
+    None without Sea_Level."""
+    if configs.sea_level is None or not ends:
+        return {}
+
+    reach = int(OUTLET_REACH)
+    rows, cols = grid.dem.shape
+    at_sea = {}
+    for comid, (row, col) in ends.items():
+        if not (reach <= row < rows - reach and reach <= col < cols - reach) or (
+                comid in network and network.out_degree(comid)):
+            continue
+
+        beside = grid.dem[row - reach:row + reach + 1, col - reach:col + reach + 1]
+        if ((beside >= OFF_RASTER_ELEVATION) | (np.abs(beside - configs.sea_level) <= AT_SEA_LEVEL)).any():
+            at_sea[comid] = row, col
+
+    return at_sea
+
+
+def open_to_the_sea(section: Section, grid: Grid, sea_grid: Grid) -> bool:
+    """Give a cross section's ordinates by the sea the sea's level instead of the wall they were sampled with, but for
+    those the bathymetry has carved since, and say whether any changed. The arrays are replaced, never changed in
+    place."""
+    xs = section.xs
+    half, spacing = xs.elevations.size // 2, float(xs.ordinate_distance)
+    where = section.row, section.col, section.direction, _length_for(half, spacing), grid.dx, grid.dy, ELEVATIONS
+    walled, _ = sample_elevations(grid.dem, *where)
+    opened, _ = sample_elevations(sea_grid.dem, *where)
+    changed = walled != opened
+    if not changed.any():
+        return False
+
+    xs.elevations = np.where(changed & (xs.elevations == walled), opened, xs.elevations)
+    if xs.profile is not None:
+        # The ground beyond the channel's banks is the ordinates (carve_channel)
+        p = xs.profile
+        at = np.rint(p.stations / spacing).astype(np.int64)
+        on = (np.abs(at) <= half) & (np.abs(p.stations - at * spacing) < 1e-6 * spacing)
+        j = np.where(on, at + half, 0)
+        xs.profile = p._replace(elevations=np.where(on & changed[j] & (p.elevations == walled[j]), opened[j],
+                                                    p.elevations))
+
+    return True
+
+
 # --- Valley overbanks (Valley_Sections) ------------------------------------------------------------------------------
 
 
 def sample_valley(grid: Grid, mannings_n: ManningsN, section: Section, direction: float, sinuosity: float,
-                  ratio: float, half: int | None = None, uneven: bool = False) -> Valley:
+                  ratio: float, half: int | None = None, uneven: bool = False, level: float | None = None) -> Valley:
     """A cross section's overbanks square to the valley (arc.xsection.valley): from each of its banks, a line in the
-    valley's direction, out `half` ordinates, or without it, to the first ground above the lower of the ends of the
-    cross section itself (as far as it was trimmed to reach), with the water they cross filled (fill_other_water):
-    both lines as far as the one that goes further, or with `uneven`, each to its own (Valley.left). The longer line's
-    length only takes the other past ground above that level, which the hydraulics don't read below it, and on flat
-    ground was a third of the ordinates; so uneven lines are for a run whose Resampler extends them when a step works
-    above that level (trim)."""
+    valley's direction, out `half` ordinates, or without it, to the first ground above `level`, by default the lower of
+    the ends of the cross section itself (as far as it was trimmed to reach), with the water they cross filled
+    (fill_other_water): both lines as far as the one that goes further, or with `uneven`, each to its own (Valley.left).
+    The longer line's length only takes the other past ground above that level, which the hydraulics don't read below
+    it, and on flat ground was a third of the ordinates; so uneven lines are for a run whose Resampler extends them
+    when a step works above that level (trim)."""
     xs = section.xs
     dx, dy = grid.dx, grid.dy
     lines, spacing = _valley_lines(section, cos_sin(direction - math.pi / 2), dx, dy)
     z = xs.elevations
     center = float(z[z.size // 2])
     ends = [float(e) for e in (z[0], z[-1]) if e < OFF_RASTER_ELEVATION]
-    level = center + max(min(ends) - center if ends else MAX_BANK_HEIGHT, 0.0)
+    if level is None:
+        level = center + max(min(ends) - center if ends else MAX_BANK_HEIGHT, 0.0)
     center_n = float(xs.mannings_n[xs.mannings_n.size // 2]) if xs.mannings_n.size else 0.0
     # Each line's reach to the first ground above the level, then the lines themselves, with the water they cross:
     # the stream cells and the water mask's (valley_overbanks, one call for what took three)
@@ -1785,6 +1922,38 @@ def unresolved_banks(xs: XSection, target_width: float) -> Banks:
     return single_cell_banks(xs)
 
 
+def find_larger_rivers(grid: Grid, cells: Cells, sections: list[Section | None], flows, network) -> np.ndarray:
+    """Which stream cells lie in a larger river's channel (arc.bathymetry.larger_rivers), from the banks found for each
+    cross section and each cell's flow; and each cross section's own_channel. Banks the water didn't show that are
+    wider apart than the 75th percentile of their reach's are taken in to its median, as the width filter takes them
+    before the channel is carved (filter_reach_widths): a search that ran out over a floodplain isn't the channel."""
+    nan = math.nan
+    found = [None if section is None else section.banks for section in sections]
+    widths = {reach: reach_widths([found[k] for k in ks if found[k] is not None])
+              for reach, ks in _cells_by_reach(cells).items()}
+    where = np.full((cells.count, 8), nan)  # x, y, cos, sin, left, right, the lower bank, the ground
+    for k, section in enumerate(sections):
+        if section is None:
+            continue
+
+        banks, channel = section.banks, (nan, nan, nan)
+        if banks is not None and banks.valid and not banks.single_cell and banks.method != "target_width":
+            _, median, widest = widths[int(cells.reaches[k])]
+            share = median / banks.top_width if banks.method not in WATER_BANKS and banks.top_width > widest else 1.0
+            channel = share * banks.left, share * banks.right, min(banks.left_elevation, banks.right_elevation)
+        where[k] = (section.col * grid.dx, section.row * grid.dy, *section.own_cos_sin(), *channel, _centre(section))
+
+    x, y, cos, sin, left, right, bank, ground = where.T
+    own_left, own_right = own_channels(cells.reaches, x, y, cos, sin, left, right)
+    for k in np.flatnonzero(np.isfinite(own_left)):
+        if sections[k] is not None:
+            sections[k].own_channel = float(own_left[k]), float(own_right[k])
+
+    return inside_larger_rivers(cells.rows, cells.cols, cells.reaches, x, y, cos, sin, np.minimum(left, own_left),
+                                np.minimum(right, own_right), bank + ABOVE_BANK, ground, flows, network, grid.dx,
+                                grid.dy)
+
+
 def bank_ceilings(sections: list[Section], ks, max_flow, slopes, roughness: DepthRoughness | None,
                   slope_factor: float, resampler: Resampler | None = None) -> np.ndarray:
     """The ceilings of cross sections ks (see arc.bathymetry.smoothing.below_ceilings): the water surface that carries
@@ -1805,10 +1974,127 @@ def bank_ceilings(sections: list[Section], ks, max_flow, slopes, roughness: Dept
     return ceilings
 
 
+def where_its_neighbours_are(section: Section, banks: Banks, resampler: Resampler | None = None) -> Banks:
+    """The banks of a channel given its reach's median width, as far to either side as its neighbours' channels go
+    (Section.own_channel), and together no wider than given. Laid evenly about the stream cell, a river whose stream
+    runs along one bank was carved half its width into the hill beside it. The banks given where the neighbours' aren't
+    known, for a creek (WIDEST_CREEK), a few cells wide whichever side they're on, or that show their own channel."""
+    own = sum(section.own_channel)
+    if banks.method != "target_width" or not own > 0.0 or banks.top_width <= WIDEST_CREEK:
+        return banks
+
+    left, right = (distance * min(banks.top_width / own, 1.0) for distance in section.own_channel)
+    if resampler is not None:
+        resampler.hold_width(section, max(left, right))
+    return with_distances(section.xs, banks, left, right)
+
+
+BAR_SHARE = 0.5  # a channel under this share as wide as its neighbours' may be a river's part this side of a bar
+BAR_WATER = 0.5  # m: how far above the stream cell ground past the bar is still the river's water
+
+
+def past_a_bar(section: Section, banks: Banks, resampler: Resampler | None = None) -> Banks:
+    """The banks of a channel found from the DEM's water, taken on past a bar the water mask doesn't have to the water
+    beyond it, out to where the neighbours' channels go (Section.own_channel) at most, where the channel is under
+    BAR_SHARE as wide as theirs. A bar or two cells of a stream line burned past one left a river 1 km wide 40 m, and
+    its baseflow was given a bed 400 m deep there. Its reach's width from then on, so that within_the_max_flow keeps it
+    out of ground above the maximum flow's water. The banks given for any other, and beside a creek (WIDEST_CREEK)."""
+    own = section.own_channel
+    if banks.method not in WATER_BANKS or not sum(own) > max(banks.top_width / BAR_SHARE, WIDEST_CREEK):
+        return banks
+
+    if resampler is not None:
+        resampler.hold_width(section, max(own))
+    xs = section.xs
+    center, spacing, water = xs.elevations.size // 2, float(xs.ordinate_distance), _centre(section) + BAR_WATER
+    sides = []
+    for ground, found, reach in ((xs.elevations[center::-1], banks.left, own[0]),
+                                 (xs.elevations[center:], banks.right, own[1])):
+        low = ground[:int(reach / spacing) + 1] <= water
+        two = np.flatnonzero(low[1:] & low[:-1])  # one low cell alone may be a dip in the land
+        sides.append(max(found, min(reach, (two[-1] + 1.5) * spacing)) if two.size else found)
+    if sides == [banks.left, banks.right]:
+        return banks
+    return with_distances(xs, banks._replace(method="target_width"), *sides)
+
+
+DAM_LENGTH = 200.0  # m along the stream: ground no longer than this between a river's water is a dam or a bridge
+
+
+def across_a_dam(order: np.ndarray, stations: np.ndarray, shown: np.ndarray) -> np.ndarray:
+    """Which of a reach's cross sections stand in a dam or a bridge: those whose water doesn't show (`shown`) between
+    two whose water does, no more than DAM_LENGTH apart along the stream. order and stations are SmoothedReach's.
+    The river passes a dam at its full width, by its gates and its spillway."""
+    at = np.arange(order.size)
+    wet = shown[order]
+    before = np.maximum.accumulate(np.where(wet, at, -1))
+    after = np.minimum.accumulate(np.where(wet, at, order.size)[::-1])[::-1]
+    within = np.zeros(order.size, dtype=bool)
+    gaps = np.flatnonzero(~wet & (before >= 0) & (after < order.size))
+    within[order[gaps]] = stations[after[gaps]] - stations[before[gaps]] <= DAM_LENGTH
+    return within
+
+
+def within_the_max_flow(section: Section, banks: Banks, q: float, slope: float, target_width: float,
+                        roughness: DepthRoughness | None, slope_factor: float, resampler: Resampler | None = None) -> Banks:
+    """The banks of a channel given its reach's median width, no farther out than the water that carries the cross
+    section's maximum flow over the DEM's ground, and no nearer than half its width prior (or half a cell): what stands
+    above that water isn't the channel's. The width is the reach's where its water shows, which can be a lake's or a
+    reservoir's, and the carve would take it through whatever is there, as the hills either side of a line burned through
+    them. The banks given, without a maximum flow or slope, or where the cross section never carries it."""
+    if banks.method != "target_width" or not (q > 0.0 and slope > 0.0):
+        return banks
+
+    xs = section.xs
+    while True:
+        level = wse_for_discharge(xs, q, slope, roughness=roughness, slope_factor=slope_factor)
+        if resampler is None or not resampler.reach_above(section, level):
+            break
+    if not math.isfinite(level):
+        return banks
+
+    spacing = float(xs.ordinate_distance)
+    least = 0.5 * (max(spacing, target_width))
+    left, right = (min(bank, max(edge, least)) for bank, edge in
+                   zip((banks.left, banks.right), top_widths(xs.elevations, spacing, level)))
+    if left == banks.left and right == banks.right:
+        return banks
+    return with_distances(xs, banks, left, right)
+
+
+# m: how far below its stream cell a channel's water may be held (channel_level).
+MAX_LEVEL_DROP = 5.0
+
+
+def channel_level(section: Section, target_width: float) -> float:
+    """The level the section's channel is carved below without Bathy_Use_Banks (held_level), at most MAX_LEVEL_DROP below
+    its stream cell; NaN where it can't be. Water that far below the stream cell isn't its river's: a thread with ground
+    that low is another's, and is left out, and banks past ground that low lie down a hillside, and the channel takes
+    its width prior instead."""
+    xs, floor = section.xs, _centre(section) - MAX_LEVEL_DROP
+    if xs.threads is not None:
+        kept = [thread for thread in xs.threads if thread_level(xs, *thread) >= floor and lowest_ground(xs, *thread) >= floor]
+        if len(kept) < len(xs.threads):
+            section.threads = xs.threads = np.array(kept) if kept else None
+
+    level = held_level(xs, section.carve_banks)
+    if level >= floor:
+        return level
+
+    banks = unresolved_banks(xs, target_width)
+    if banks.valid and banks.left + banks.right < section.carve_banks.left + section.carve_banks.right:
+        section.carve_banks = banks
+        section.hydraulic_banks = dividing_banks(section, banks)
+        level = held_level(xs, banks)
+
+    return level if level >= floor else math.nan
+
+
 def apply_bathymetry(configs: Configs, grid: Grid, cells: Cells, sections: list[Section], network, slopes, baseflow,
-                     target_depth, target_width, water_n: float, *, stream_cells=None, outlets=None, max_flow=None,
+                     target_depth, target_width, water_n: float, *, stream_cells=None, outlets=None, left_out=None,
+                     max_flow=None,
                      roughness: DepthRoughness | None = None, resampler: Resampler | None = None,
-                     carved=None) -> SparseRaster:
+                     carved=None, sizes=None) -> SparseRaster:
     """Smooth the banks, find, smooth and carve each channel, and return the filled bathymetry raster (as a
     SparseRaster).
 
@@ -1819,11 +2105,14 @@ def apply_bathymetry(configs: Configs, grid: Grid, cells: Cells, sections: list[
     water_n, the water class's Manning's n, is the n the channel has between its banks, so the cross section is
     given it there: between the banks the hydraulics use, which the width filter may have moved from the banks
     found (run() gives it between those). `stream_cells` and outlets help order the cross sections of a reach none of
-    whose neighbours has any (see order_reach). With max_flow, each cell's maximum flow, and the rating curves'
+    whose neighbours has any, and left_out, each reach's cells in a larger river, keep their place in the order of the
+    rest (see order_reach). With max_flow, each cell's maximum flow, and the rating curves'
     roughness, a bank from the DEM above the water that carries the maximum flow isn't an observation of the bank
-    elevation (bank_ceilings). A resampler extends trimmed cross sections where they're too short for a step.
+    elevation (bank_ceilings), and a channel given its reach's width isn't carved past that water
+    (within_the_max_flow). A resampler extends trimmed cross sections where they're too short for a step.
     `carved`, if given, is called with each carved cross section's index right after its carve, when the banks of
-    every cross section are final (see ValleyOverbanks).
+    every cross section are final (see ValleyOverbanks). `sizes` is each cell's flow, by which the larger of two rivers
+    whose channels overlap is told (see Burns), if given.
 
     With `Bathy_Use_Banks`, a cross section whose banks weren't found (none, or a single cell from the width prior) and
     whose baseflow is below Bathy_Bankless_Max_Baseflow is carved to carry the baseflow at its stream cell's level,
@@ -1852,12 +2141,13 @@ def apply_bathymetry(configs: Configs, grid: Grid, cells: Cells, sections: list[
                                     [sections[k].banks for k in ks],
                                     None if max_flow is None else bank_ceilings(
                                         sections, ks, max_flow, slopes, roughness, configs.slope_adjustment_factor,
-                                        resampler))
+                                        resampler), np.asarray(target_width, dtype=np.float64)[ks])
                for reach, ks in by_reach.items()}
     
     smoothed = smooth_bank_elevations(network, reaches, grid.dx, grid.dy, smooth=configs.bathy_smooth_banks,
-                                      stream_cells=stream_cells, outlets=outlets)
+                                      stream_cells=stream_cells, outlets=outlets, left_out=left_out)
 
+    levels: dict[int, float] = {}
     for reach, ks in list(by_reach.items()):
         result = smoothed[reach]
         if use_banks and not np.isfinite(result.bank_elevations).any():
@@ -1869,10 +2159,18 @@ def apply_bathymetry(configs: Configs, grid: Grid, cells: Cells, sections: list[
             del by_reach[reach], reaches[reach]
             continue
 
+        shown = np.array([sections[k].banks.valid and sections[k].banks.method in WATER_BANKS for k in ks])
+        in_dam = across_a_dam(result.order, np.asarray(result.stations), shown)
         for position, k in enumerate(ks):
             banks = result.banks[position]
             if not banks.valid and resampler is not None:
                 resampler.hold_width(sections[k], float(target_width[k]))
+            if banks.valid and not use_banks:
+                banks = past_a_bar(sections[k], where_its_neighbours_are(sections[k], banks, resampler), resampler)
+            bridged = in_dam[position] and sum(sections[k].own_channel) > WIDEST_CREEK
+            if banks.valid and max_flow is not None and not bridged:
+                banks = within_the_max_flow(sections[k], banks, float(max_flow[k]), float(slopes[k]),
+                                            float(target_width[k]), roughness, configs.slope_adjustment_factor, resampler)
 
             sections[k].carve_banks = banks if banks.valid else unresolved_banks(sections[k].xs, float(target_width[k]))
             sections[k].hydraulic_banks = dividing_banks(sections[k], sections[k].carve_banks)
@@ -1882,8 +2180,23 @@ def apply_bathymetry(configs: Configs, grid: Grid, cells: Cells, sections: list[
             if use_banks and _carved_to_its_stream(sections[k], float(baseflow[k]), configs.bathy_bankless_max_baseflow):
                 result.bank_elevations[position] = _centre(sections[k])
 
+            if not use_banks:
+                levels[k] = channel_level(sections[k], float(target_width[k]))
+
             sections[k].bank_elevation = float(result.bank_elevations[position])
             set_water_roughness(sections[k].xs, sections[k].hydraulic_banks, water_n)
+
+    def depth_at(k, slope):
+        section = sections[k]
+        level = section.bank_elevation if use_banks else levels[k]
+        return bathymetry_depth(section.xs, section.carve_banks, float(baseflow[k]), slope,
+                                trapezoid_height=configs.bathy_trap_h,
+                                target_depth=None if math.isnan(target_depth[k]) else float(target_depth[k]),
+                                mannings_n=water_n, roughness=roughness,
+                                slope_factor=configs.slope_adjustment_factor,
+                                bank_elevation=level if use_banks else None,
+                                divide=with_threads(section.hydraulic_banks, section.xs.threads),
+                                level=None if use_banks else level)
 
     depths, applies = {}, {}
     for reach, ks in by_reach.items():
@@ -1891,13 +2204,15 @@ def apply_bathymetry(configs: Configs, grid: Grid, cells: Cells, sections: list[
         for k in ks:
             section = sections[k]
             section.carve = "none"
-            depth = bathymetry_depth(section.xs, section.carve_banks, float(baseflow[k]), float(slopes[k]),
-                                     trapezoid_height=configs.bathy_trap_h,
-                                     target_depth=None if math.isnan(target_depth[k]) else float(target_depth[k]),
-                                     mannings_n=water_n, roughness=roughness,
-                                     slope_factor=configs.slope_adjustment_factor,
-                                     bank_elevation=section.bank_elevation if use_banks else None,
-                                     divide=with_threads(section.hydraulic_banks, section.xs.threads))
+            level = section.bank_elevation if use_banks else levels[k]
+            if not use_banks and math.isnan(level):
+                # No channel here holds its baseflow anywhere near the stream: a rating curve would have it run off
+                section.usable = False
+                depths[reach].append(math.nan)
+                applies[reach].append(False)
+                continue
+
+            depth = depth_at(k, float(slopes[k]))
             depths[reach].append(depth.depth)
             applies[reach].append(depth.apply)
             if depth.apply:
@@ -1907,10 +2222,21 @@ def apply_bathymetry(configs: Configs, grid: Grid, cells: Cells, sections: list[
 
             if depth.apply and depth.source == "baseflow_manning" and 0.0 < depth.depth < math.inf:
                 # The level the baseflow fills the channel to: the carve's reference (see smooth_channel_depths)
-                section.baseflow_level = section.bank_elevation if use_banks else _centre(section)
+                section.baseflow_level = level
 
     # Without bed smoothing, a running median of one cross section and no cap leave each bed as it is
     smooth_bed = configs.bathy_smooth_bed
+    if not smooth_bed:
+        for reach, ks in by_reach.items():
+            order, along = smoothed[reach].order, np.asarray(smoothed[reach].stations, dtype=np.float64)
+            again = spike_slopes(np.array(depths[reach], dtype=np.float64)[order], along,
+                                 np.asarray(slopes, dtype=np.float64)[np.array(ks)[order]])
+            for position in np.flatnonzero(np.isfinite(again)):
+                at = int(order[position])
+                depth = depth_at(ks[at], float(again[position]))
+                if depth.apply and 0.0 < depth.depth < depths[reach][at]:
+                    depths[reach][at] = depth.depth
+
     channels = smooth_channel_depths(network, reaches, {reach: smoothed[reach] for reach in reaches}, depths,
                                      grid.dx, grid.dy, use_banks=use_banks,
                                      max_bed_grade=MAX_BED_GRADE if configs.bathy_bed_cap and smooth_bed else None,
@@ -1928,10 +2254,14 @@ def apply_bathymetry(configs: Configs, grid: Grid, cells: Cells, sections: list[
         section = sections[k]
         changed = carve_channel(section.xs, section.carve_banks, carve[k], trapezoid_height=configs.bathy_trap_h,
                                 bank_elevation=section.bank_elevation if use_banks else None,
-                                keep_ground=configs.subcell_channels)
+                                keep_ground=configs.subcell_channels,
+                                level=None if use_banks or math.isnan(section.baseflow_level)
+                                else section.baseflow_level)
         burned = changed.copy()
         burned[burned.size // 2] = True  # the cells Burns takes: those changed and the centre's
-        burns.add(*section.cells(burned), section.xs.elevations, changed)
+        spacing = float(section.xs.ordinate_distance)
+        own = None if math.isnan(section.own_channel[0]) else tuple(int(d / spacing) for d in section.own_channel)
+        burns.add(*section.cells(burned), section.xs.elevations, changed, 0.0 if sizes is None else float(sizes[k]), own)
         if carved is not None:
             carved(k)
 
@@ -1996,8 +2326,10 @@ def rating_curves(configs: Configs, grid: Grid, cells: Cells, sections: list, sl
 
         elevation = _centre(section)
         while True:
+            # The standard step puts the baseflow among its own flows
             curve = rating_curve(section.xs, float(max_flow[k]), float(slopes[k]), increments,
-                                 baseflow=float(baseflow[k]), roughness=roughness,
+                                 baseflow=0.0 if configs.standard_step else float(baseflow[k]),
+                                 baseflow_level=section.baseflow_level, roughness=roughness,
                                  slope_factor=configs.slope_adjustment_factor)
             if resampler is None or not resampler.reach_above(section, _curve_top(
                     curve, section.xs, float(max_flow[k]), float(slopes[k]), increments, roughness,
@@ -2069,6 +2401,11 @@ def _drop_at_edge(configs: Configs, grid: Grid, section: Section | None, curves:
     if section is None or not section.usable:
         return False
 
+    if section.xs.threads is None and not configs.edge_margin > 0.0:
+        profile = hydraulic_profile(section.xs)
+        if _stops_on_the_raster(profile.elevations, profile.center, float(top)):
+            return False  # as nearly every cross section, without the rest
+
     if resampler is not None:
         resampler.reach_above(section, top)
 
@@ -2119,6 +2456,19 @@ def reaches_edge(section: Section, wse: float, grid: Grid, margin: float = 0.0) 
                 return True
             
     return False
+
+
+@njit(cache=True, error_model="numpy")
+def _stops_on_the_raster(elevations, center, level):
+    """Whether the first vertex above a level out from a profile's centre is on each side ground, and no wall."""
+    for step in (-1, 1):
+        j = center + step
+        while 0 <= j < elevations.size and not elevations[j] > level:
+            j += step
+        if not (0 <= j < elevations.size and elevations[j] < OFF_RASTER_ELEVATION):
+            return False
+
+    return True
 
 
 @njit(cache=True, error_model="numpy")
@@ -2353,6 +2703,9 @@ def _run(configs: Configs, *, quiet: bool, write: bool, trim: bool) -> Results:
                     resampler.extend(section, 2 * (section.xs.elevations.size // 2)):
                 along = water_along(section, water, grid, water_value)
 
+            if trim and resampler.reach_banks(section, ceiling, along, water_value):
+                along = water_along(section, water, grid, water_value)
+
             section.banks = find_banks(section.xs, target_width=width, land_cover=along,
                                        water_value=water_value if along is not None else None, at=at,
                                        ceiling=ceiling)
@@ -2378,6 +2731,16 @@ def _run(configs: Configs, *, quiet: bool, write: bool, trim: bool) -> Results:
         if (k + 1) % RELEASE_EVERY == 0:
             # Each cross section was sampled out further than it's trimmed to (see arc._memory)
             release_freed_memory()
+
+    # A creek's last cells lie in the river it flows into, whose water and channel are the river's
+    in_larger_river = None
+    sizes = max_flow if (max_flow > 0.0).any() else baseflow  # which river is larger
+    if network is not None and not manual and (sizes > 0.0).any():
+        in_larger_river = find_larger_rivers(grid, cells, sections, sizes, network)
+        for k in np.flatnonzero(in_larger_river):
+            sections[k] = None
+        LOG.info(f"{np.count_nonzero(in_larger_river)} stream cells lie in a larger river's channel, and have no cross "
+                 "section of their own")
 
     release_freed_memory()
 
@@ -2413,11 +2776,20 @@ def _run(configs: Configs, *, quiet: bool, write: bool, trim: bool) -> Results:
     else:
         stream_reaches = None
 
+    # The cells of each reach that lie in a larger river, which still count in the order of the reach's others
+    left_out = None
+    if in_larger_river is not None and in_larger_river.any():
+        left_out = {int(reach): tuple(at[in_larger_river & (cells.reaches == reach)].astype(np.int64)
+                                      for at in (cells.rows, cells.cols))
+                    for reach in np.unique(cells.reaches[in_larger_river])}
+
     results = Results(configs, cells, slopes, baseflow, max_flow, sections, slope_sources=slope_sources,
-                      skipped=skipped)
+                      skipped=skipped, in_larger_river=in_larger_river)
     # Without the cross-section file, which writes each cross section's own ordinates, those beyond the channel go
     # where the valley's overbanks replace them
-    valleys = ValleyOverbanks(configs, grid, cells, sections, mannings_n, slopes,
+    # The hydraulics see the sea as open water, where finding the banks and carving had walls
+    sea_grid = with_the_sea(configs, grid)
+    valleys = ValleyOverbanks(configs, sea_grid, cells, sections, mannings_n, slopes,
                               channel_only=trim and not configs.xs_out_file, uneven=trim) \
         if configs.valley_sections else None
     bathymetry = None
@@ -2427,10 +2799,16 @@ def _run(configs: Configs, *, quiet: bool, write: bool, trim: bool) -> Results:
         early = valleys is not None and valleys.channel_only and not configs.subcell_channels
         bathymetry = apply_bathymetry(configs, grid, cells, sections, network, slopes, baseflow, target_depth,
                                       target_width, water_n, stream_cells=stream_reaches, outlets=outlets,
-                                      max_flow=max_flow, roughness=roughness, resampler=resampler,
+                                      left_out=left_out, max_flow=max_flow, roughness=roughness, resampler=resampler, sizes=sizes,
                                       carved=_valleys_as_carved(sections, valleys) if early else None)
         
     usable = [(k, s) for k, s in enumerate(sections) if s is not None and s.usable]
+    if sea_grid is not grid:
+        opened = sum(open_to_the_sea(section, grid, sea_grid) for _, section in usable if not section.manual)
+        LOG.info(f"Sea_Level: {opened} cross sections reach the sea")
+        if resampler is not None:
+            resampler.grid = sea_grid
+
     for _, section in usable:
         set_bank_distances(section.xs, with_threads(section.hydraulic_banks, section.xs.threads))
 
@@ -2453,33 +2831,40 @@ def _run(configs: Configs, *, quiet: bool, write: bool, trim: bool) -> Results:
 
         def drop_at_edge(k, curves):
             nonlocal dropped
-            dropped += drop_edge_curve(configs, grid, sections[k], curves, k, resampler)
+            dropped += drop_edge_curve(configs, grid, sections[k], curves, k, resampler)  # noqa: F821
 
         def drop_at_edges(ks):
             nonlocal dropped
             stepped[ks] = True
-            dropped += drop_edge_curves(configs, grid, sections, results.curves, resampler, ks)
+            dropped += drop_edge_curves(configs, grid, sections, results.curves, resampler, ks)  # noqa: F821
 
         results.curves = rating_curves(configs, grid, cells, sections, slopes, baseflow, max_flow, roughness, quiet,
                                        resampler, rated=drop_at_edge if configs.drop_edge_sections else None)
         if configs.standard_step:
             elevations = grid.elevations(cells.rows, cells.cols)
             levels = np.array([math.nan if s is None else s.baseflow_level for s in sections])
+            mouths = river_mouths(configs, grid, network, outlets)
+            if mouths:
+                # A channel burned below the sea it runs into is full to the sea's level, if its banks hold that
+                for k in np.flatnonzero(np.isin(cells.reaches, list(mouths)) & (levels < configs.sea_level)):
+                    levels[k] = max(levels[k], min(configs.sea_level, spill_level(sections[k].xs, sections[k].carve_banks)))
             step = apply_standard_step(network, cells.rows, cells.cols, cells.reaches, sections, slopes, max_flow,
                                           baseflow, results.curves, grid.dx, grid.dy, roughness=roughness,
                                           slope_factor=configs.slope_adjustment_factor,
                                           eddy_length=configs.standard_step_eddy_length, stream_cells=stream_reaches,
-                                          outlets=outlets, elevations=np.where(elevations >= OFF_RASTER_ELEVATION,
-                                                                               np.nan, elevations),
+                                          outlets=outlets, left_out=left_out,
+                                          elevations=np.where(elevations >= OFF_RASTER_ELEVATION, np.nan, elevations),
                                           baseflow_levels=levels,
                                           ensure_level=None if resampler is None else
                                           lambda k, level, sampler=resampler: sampler.reach_above(sections[k], level),
-                                          outlet_wse=outlet_levels(configs, grid),
+                                          outlet_wse=outlet_levels(configs, grid), mouths=mouths,
+                                          sea_level=configs.sea_level,
                                           reach_done=drop_at_edges if configs.drop_edge_sections else None)
             results.step = step
             LOG.info(f"Standard step: {step.cells} rating curves linked, {step.critical} of {step.steps} "
                      f"steps at critical depth, {step.held} water surfaces held at the baseflow level"
-                     + (f", {step.given} outlets started from Outlet_WSE_File" if configs.outlet_wse_file else ""))
+                     + (f", {step.given} outlets started from Outlet_WSE_File" if configs.outlet_wse_file else "")
+                     + (f", {step.at_sea} from the sea" if mouths else ""))
             if configs.drop_edge_sections:
                 # Any cell with a curve the step didn't rewrite
                 drop_at_edges(np.flatnonzero(~stepped))
@@ -2508,7 +2893,7 @@ def _run(configs: Configs, *, quiet: bool, write: bool, trim: bool) -> Results:
             samples, roughness=roughness, slope_factor=configs.slope_adjustment_factor, reach_lengths=lengths)
 
     # Done with the input rasters: they go before the bathymetry raster is made, so that it isn't in memory with them
-    del resampler, mannings_n, water
+    del resampler, mannings_n, water, sea_grid
     grid = grid._replace(dem=None, streams=None, land_cover=None, water_mask=None, stream_cells=None,
                          stream_starts=None)
     if bathymetry is not None:

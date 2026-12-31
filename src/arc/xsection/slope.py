@@ -8,7 +8,7 @@ grid, the straight line between two of its stair-step cells is longer than the s
 The slope methods (Stream_Slope_Method), and when each can't give a slope:
 
 - local_average: each cell's slope is the mean of its slopes to the reach's other cells within Gen_Slope_Dist cells
-  of it along each axis, kept between 0.00001 and 0.5 (local_average_slopes). None for a cell with no other cell of
+  of it along each axis, kept between 0.00005 and 0.5 (local_average_slopes). None for a cell with no other cell of
   its reach that near, and the reach's slope is the median of its cells'. With a stream network, arc.pipeline counts
   the cells of the reach's main-stem neighbours too (main_stem_above, and the reach below), so that a cell near a
   junction isn't averaged over one side of it alone: one-sided, the slopes jumped across junctions.
@@ -38,7 +38,7 @@ from numba import njit
 
 from arc.xsection.stream_path import _columns_between, _row_index
 
-MIN_SLOPE = 1e-5
+MIN_SLOPE = 5e-5  # Internal testing suggests that this is a good floor
 MAX_SLOPE = 0.5
 NO_DATA = -9999.0  # an elevation at or below this is missing
 
@@ -353,7 +353,7 @@ def fill_unresolved_reach_slopes(network: nx.DiGraph, slopes: dict) -> set:
 
 
 def end_point_slope(line, length: float, dem: np.ndarray, geotransform) -> float:
-    """The drop between the ends of a reach's line over its length in metres, at least 0.00001 (the end_points
+    """The drop between the ends of a reach's line over its length in metres, at least MIN_SLOPE (the end_points
     method).
 
     `line` is a shapely LineString or MultiLineString in the DEM's coordinates, of which only the longest part counts.

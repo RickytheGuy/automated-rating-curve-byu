@@ -17,11 +17,12 @@ The VDT database, the curve file and the AP database carry each cell's QA_Flag t
 | NO_SLOPE | 32 | It was skipped: neither the DEM nor the stream network gave its reach a slope. |
 | NO_CROSS_SECTION | 64 | It has no cross section: its centre had no data. |
 | REACH_DROPPED | 128 | Its reach was dropped from the bathymetry and the rating curves: no bank elevation anywhere (Bathy_Use_Banks). |
-| NO_RATING_CURVE | 256 | Its cross section gave no rating curve: the discharge at the top is more than half the maximum flow away from it. |
+| NO_RATING_CURVE | 256 | Its cross section gave no rating curve: it never carries the maximum flow. |
 | EDGE_DROPPED | 512 | Its rating curve was dropped, its water reaching the raster's edge (Drop_Edge_Sections). |
 | CURVE_SPILLS | 1024 | Its rating curve's top discharge isn't the maximum flow: its water spills over a bank there. |
 | STEP_HELD | 2048 | The standard step held its water at its baseflow level at some flow. |
 | STEP_CRITICAL | 4096 | The standard step put its water at critical depth at some flow: no subcritical water surface was there. |
+| IN_LARGER_RIVER | 8192 | It has no cross section: it lies in the channel of a larger river its reach flows into (arc.bathymetry.larger_rivers). |
 """
 from __future__ import annotations
 
@@ -65,6 +66,7 @@ class QA(IntFlag):
     CURVE_SPILLS = 1024
     STEP_HELD = 2048
     STEP_CRITICAL = 4096
+    IN_LARGER_RIVER = 8192
 
 
 def qa_names(flag: int) -> str:
@@ -86,12 +88,18 @@ def is_narrow(section) -> bool:
     return bool(np.isfinite(width) and width < NARROW_CELLS * float(section.xs.ordinate_distance))
 
 
+def _in_larger_river(results, k: int) -> bool:
+    return results.in_larger_river is not None and bool(results.in_larger_river[k])
+
+
 def rating_curve_status(results, k: int) -> str:
-    """Whether cell k got a rating curve, or why not: rated, no_cross_section, reach_dropped, edge or no_curve ("" for
-    a run that makes no rating curves)."""
+    """Whether cell k got a rating curve, or why not: rated, in_larger_river, no_cross_section, reach_dropped, edge or
+    no_curve ("" for a run that makes no rating curves)."""
     section = results.sections[k]
     if results.curves is None:
         return ""
+    if _in_larger_river(results, k):
+        return "in_larger_river"
     if section is None:
         return "no_cross_section"
     if not section.usable:
@@ -106,40 +114,42 @@ def qa_flags(results) -> np.ndarray:
     cells, sections, curves, step = results.cells, results.sections, results.curves, results.step
     flags = np.zeros(cells.count, dtype=np.int64)
     for k in range(cells.count):
-        flag = QA(0)
+        flag = 0  # and the flags' values, as numbers: the enum's own | is a hundred times slower
         if results.slope_sources is not None and results.slope_sources[k] == SLOPE_FROM_NEIGHBOURS:
-            flag |= QA.SLOPE_FROM_NEIGHBOURS
+            flag |= QA.SLOPE_FROM_NEIGHBOURS.value
         section = sections[k]
-        if section is None:
-            flag |= QA.NO_CROSS_SECTION
+        if _in_larger_river(results, k):
+            flag |= QA.IN_LARGER_RIVER.value
+        elif section is None:
+            flag |= QA.NO_CROSS_SECTION.value
         else:
             if (section.row, section.col) != (int(cells.rows[k]), int(cells.cols[k])) and not section.manual:
-                flag |= QA.LOW_SPOT_MOVED
+                flag |= QA.LOW_SPOT_MOVED.value
             if section.banks is not None and section.banks.method in _NOT_FOUND:
-                flag |= QA.NO_BANKS_FOUND
+                flag |= QA.NO_BANKS_FOUND.value
             if is_narrow(section) and not section.xs.subcell:
-                flag |= QA.NARROW_CHANNEL
+                flag |= QA.NARROW_CHANNEL.value
             if section.carve == "stream_level":
-                flag |= QA.CARVED_TO_STREAM
+                flag |= QA.CARVED_TO_STREAM.value
             if not section.usable:
-                flag |= QA.REACH_DROPPED
+                flag |= QA.REACH_DROPPED.value
 
         status = rating_curve_status(results, k)
         if status == "edge":
-            flag |= QA.EDGE_DROPPED
+            flag |= QA.EDGE_DROPPED.value
         elif status == "no_curve":
-            flag |= QA.NO_RATING_CURVE
+            flag |= QA.NO_RATING_CURVE.value
         elif status == "rated":
             top = float(curves.increments[k, -1, Q])
             if abs(top / float(results.max_flow[k]) - 1.0) > _SPILL_TOLERANCE:
-                flag |= QA.CURVE_SPILLS
+                flag |= QA.CURVE_SPILLS.value
 
         if step is not None and step.held_at is not None:
             if step.held_at[k]:
-                flag |= QA.STEP_HELD
+                flag |= QA.STEP_HELD.value
             if step.critical_at[k]:
-                flag |= QA.STEP_CRITICAL
-        flags[k] = int(flag)
+                flag |= QA.STEP_CRITICAL.value
+        flags[k] = flag
 
     return flags
 

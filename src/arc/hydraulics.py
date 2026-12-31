@@ -43,6 +43,7 @@ from __future__ import annotations
 import math
 import weakref
 from collections import deque
+from functools import lru_cache
 from typing import NamedTuple
 
 import numpy as np
@@ -311,10 +312,11 @@ def _profile_side(stations, elevations, n0, center, step, wse, bank, extent, k_d
 @njit(cache=True, error_model="numpy")
 def _profile_sides(stations, elevations, n0, center, step, levels, first, bank, k_decay, shallow_factor, deep_factor,
                    out, connect=None):
-    """_profile_side, walking out to the water's edge, at each water surface levels[first:], which ascend: out[i] gets
-    its eight sums at levels[i], each summed in the order _profile_side sums it, so the same numbers. Each segment's
-    geometry is worked out once for all the water surfaces over it, which takes half the time of one at a time.
-    With connection levels (connect, not empty), _side_connected's sums instead."""
+    """_profile_side, walking out to the water's edge, at each water surface levels[first:], which ascend: out[:, i]
+    gets its eight sums at levels[i], each summed in the order _profile_side sums it, so the same numbers. Each
+    segment's geometry is worked out once for all the water surfaces over it, and a row of out for each sum lets the
+    compiler work several of them out at a time. With connection levels (connect, not empty), _side_connected's sums
+    instead."""
     if connect is not None:  # noqa: SIM102 (apart, so that compiling without connect drops the branch)
         if connect.size > 0:
             _sides_connected(stations, elevations, n0, center, step, levels, first, bank, connect, k_decay,
@@ -325,34 +327,41 @@ def _profile_sides(stations, elevations, n0, center, step, levels, first, bank, 
     end = elevations.size - 1 if step > 0 else 0
     origin = stations[center]
     divided = bank >= 0.0 and bank < abs(stations[end] - origin)
-    constant_n = shallow_factor == deep_factor
+    # The perimeter and top width of the segments passed so far, the same at every water surface still walking out: it
+    # takes them where it stops
+    channel_perimeter = channel_top_width = overbank_perimeter = overbank_top_width = 0.0
     j = center
     z_in = elevations[j]
     d_in = abs(stations[j] - origin)
     while first < m:
-        if j == end:
-            # The water reaches the wall at the end
+        at_wall = j == end
+        z_out = np.inf if at_wall else elevations[j + step]
+        # The water surfaces that meet the ground on this segment, which are the lowest of those still walking out, or
+        # all of them at the wall at the end
+        split = m if at_wall else first
+        while split < m and not levels[split] > z_out:
+            split += 1
+
+        for i in range(first, split):
+            out[1, i], out[2, i], out[5, i], out[6, i] = \
+                channel_perimeter, channel_top_width, overbank_perimeter, overbank_top_width
+
+        if at_wall:
             for i in range(first, m):
                 depth_end = levels[i] - elevations[end]
                 n_15 = _scaled_n_15(n0[end], 0.5 * depth_end, k_decay, shallow_factor, deep_factor)
                 if divided:
-                    out[i, 5] += depth_end
-                    out[i, 7] += depth_end * n_15
+                    out[5, i] += depth_end
+                    out[7, i] += depth_end * n_15
                 else:
-                    out[i, 1] += depth_end
-                    out[i, 3] += depth_end * n_15
+                    out[1, i] += depth_end
+                    out[3, i] += depth_end * n_15
             break
-        
-        z_out = elevations[j + step]
+
         d_out = abs(stations[j + step] - origin)
         width = d_out - d_in
         rise = z_out - z_in
         length = math.sqrt(width * width + rise * rise)
-        # The water surfaces that meet the ground on this segment, which are the lowest of those still walking out
-        split = first
-        while split < m and not levels[split] > z_out:
-            split += 1
-
         for i in range(first, split):
             depth_in = levels[i] - z_in
             wet = depth_in / rise
@@ -360,40 +369,54 @@ def _profile_sides(stations, elevations, n0, center, step, levels, first, bank, 
                          depth_in, 0.0, n0[j], k_decay, shallow_factor, deep_factor)
 
         if split < m:
-            # Those over it all the way, wet 1: how much of it is in the channel is the same for all of them, so each
-            # way of dividing it has a loop of its own
-            wet = 1.0
-            in_channel = _in_channel(divided, bank, d_in, d_out, width, rise, wet)
-            n_15_fixed = _scaled_n_15(n0[j], 0.0, k_decay, shallow_factor, deep_factor)
-            if in_channel == wet:
-                for i in range(split, m):
-                    depth_in, depth_out = levels[i] - z_in, levels[i] - z_out
-                    depth = 0.5 * (depth_in + depth_out)
-                    n_15 = n_15_fixed if constant_n and depth == depth else \
-                        _scaled_n_15(n0[j], depth, k_decay, shallow_factor, deep_factor)  # noqa: PLR0124
-                    out[i, 0] += width * wet * (depth_in + depth_out) / 2
-                    out[i, 1] += wet * length
-                    out[i, 3] += wet * length * n_15
-                    out[i, 2] += width * wet
+            # Those over it all the way, wet 1: how much of it is in the channel is the same for all of them
+            in_channel = _in_channel(divided, bank, d_in, d_out, width, rise, 1.0)
+            if in_channel == 1.0:
+                _add_covered(levels[split:], out[0, split:], out[3, split:], z_in, z_out, width, length, n0[j],
+                             k_decay, shallow_factor, deep_factor)
+                channel_perimeter += length
+                channel_top_width += width
             elif in_channel == 0.0:
-                for i in range(split, m):
-                    depth_in, depth_out = levels[i] - z_in, levels[i] - z_out
-                    depth = 0.5 * (depth_in + depth_out)
-                    n_15 = n_15_fixed if constant_n and depth == depth else \
-                        _scaled_n_15(n0[j], depth, k_decay, shallow_factor, deep_factor)  # noqa: PLR0124
-                    out[i, 4] += width * wet * (depth_in + depth_out) / 2
-                    out[i, 5] += wet * length
-                    out[i, 7] += wet * length * n_15
-                    out[i, 6] += width * wet
+                _add_covered(levels[split:], out[4, split:], out[7, split:], z_in, z_out, width, length, n0[j],
+                             k_decay, shallow_factor, deep_factor)
+                overbank_perimeter += length
+                overbank_top_width += width
             else:
                 for i in range(split, m):
                     depth_in, depth_out = levels[i] - z_in, levels[i] - z_out
-                    _add_segment(out, i, in_channel, width, rise, length, wet, depth_in, depth_out, n0[j], k_decay,
+                    _add_segment(out, i, in_channel, width, rise, length, 1.0, depth_in, depth_out, n0[j], k_decay,
                                  shallow_factor, deep_factor)
+                channel_perimeter += in_channel * length
+                channel_top_width += width * in_channel
+                overbank_perimeter += (1.0 - in_channel) * length
+                overbank_top_width += width * (1.0 - in_channel)
 
         first = split
         j += step
         z_in, d_in = z_out, d_out
+
+
+@njit(cache=True, error_model="numpy")
+def _add_covered(levels, area, weighted, z_in, z_out, width, length, n0, k_decay, shallow_factor, deep_factor):
+    """Add a segment under water all along at each of levels, all of it in the channel or all in the overbank, to the
+    area and the sum of P * n**1.5 there, as _profile_side does. Kept to what the compiler works out several levels at
+    a time of: no branch, and arrays from their first element."""
+    if shallow_factor == deep_factor:
+        n = n0 * deep_factor
+        n_15 = n * math.sqrt(n)
+        for i in range(levels.size):
+            depths = (levels[i] - z_in) + (levels[i] - z_out)
+            area[i] += width * depths / 2
+            # A water surface that isn't a number has no n either (_scaled_n_15)
+            weighted[i] += length * n_15 if depths == depths else np.nan  # noqa: PLR0124
+        return
+
+    spread = shallow_factor - deep_factor
+    for i in range(levels.size):
+        depths = (levels[i] - z_in) + (levels[i] - z_out)
+        n = n0 * (deep_factor + spread / (1.0 + k_decay * max(0.5 * depths, 0.0)))
+        area[i] += width * depths / 2
+        weighted[i] += length * (n * math.sqrt(n))
 
 
 @njit(cache=True, error_model="numpy")
@@ -412,32 +435,32 @@ def _in_channel(divided, bank, d_in, d_out, width, rise, wet):
 def _add_segment(sums, i, in_channel, width, rise, length, wet, depth_in, depth_out, n0, k_decay, shallow_factor,
                  deep_factor):
     """Add a segment, in_channel of it in the channel (_in_channel), with Manning's n0 before scaling for depth, to
-    _profile_side's eight sums, sums[i], as _profile_side does."""
+    _profile_side's eight sums, sums[:, i], as _profile_side does."""
     if in_channel == wet:
         n_15 = _scaled_n_15(n0, 0.5 * (depth_in + depth_out), k_decay, shallow_factor, deep_factor)
-        sums[i, 0] += width * wet * (depth_in + depth_out) / 2
-        sums[i, 1] += wet * length
-        sums[i, 3] += wet * length * n_15
-        sums[i, 2] += width * wet
+        sums[0, i] += width * wet * (depth_in + depth_out) / 2
+        sums[1, i] += wet * length
+        sums[3, i] += wet * length * n_15
+        sums[2, i] += width * wet
     elif in_channel == 0.0:
         n_15 = _scaled_n_15(n0, 0.5 * (depth_in + depth_out), k_decay, shallow_factor, deep_factor)
-        sums[i, 4] += width * wet * (depth_in + depth_out) / 2
-        sums[i, 5] += wet * length
-        sums[i, 7] += wet * length * n_15
-        sums[i, 6] += width * wet
+        sums[4, i] += width * wet * (depth_in + depth_out) / 2
+        sums[5, i] += wet * length
+        sums[7, i] += wet * length * n_15
+        sums[6, i] += width * wet
     else:
         depth_bank = depth_in - in_channel * rise
         outer = wet - in_channel
         n_15 = _scaled_n_15(n0, 0.5 * (depth_in + depth_bank), k_decay, shallow_factor, deep_factor)
-        sums[i, 0] += width * in_channel * (depth_in + depth_bank) / 2
-        sums[i, 1] += in_channel * length
-        sums[i, 3] += in_channel * length * n_15
-        sums[i, 2] += width * in_channel
+        sums[0, i] += width * in_channel * (depth_in + depth_bank) / 2
+        sums[1, i] += in_channel * length
+        sums[3, i] += in_channel * length * n_15
+        sums[2, i] += width * in_channel
         n_15 = _scaled_n_15(n0, 0.5 * (depth_bank + depth_out), k_decay, shallow_factor, deep_factor)
-        sums[i, 4] += width * outer * (depth_bank + depth_out) / 2
-        sums[i, 5] += outer * length
-        sums[i, 7] += outer * length * n_15
-        sums[i, 6] += width * outer
+        sums[4, i] += width * outer * (depth_bank + depth_out) / 2
+        sums[5, i] += outer * length
+        sums[7, i] += outer * length * n_15
+        sums[6, i] += width * outer
 
 
 @njit(cache=True, error_model="numpy")
@@ -791,7 +814,7 @@ def _first_above(levels, lo, hi, value):
 @njit(cache=True, error_model="numpy")
 def _sides_connected(stations, elevations, n0, center, step, levels, first, bank, connect, k_decay, shallow_factor,
                      deep_factor, out):
-    """_side_connected at each water surface levels[first:], which ascend, added to out[i] as _profile_sides adds
+    """_side_connected at each water surface levels[first:], which ascend, added to out[:, i] as _profile_sides adds
     its sums: the same numbers, each segment's geometry worked out once for all the levels it holds water at, those
     above its connection level."""
     m = levels.size
@@ -828,7 +851,7 @@ def _sides_connected(stations, elevations, n0, center, step, levels, first, bank
                 sums = _segment_sums(levels[i], z_in, z_out, d_in, d_out, width, rise, length, divided, bank, n0[j],
                                      n_15_fixed, constant_n, k_decay, shallow_factor, deep_factor)
                 for q in range(8):
-                    out[i, q] += sums[q]
+                    out[q, i] += sums[q]
 
             if full < m:
                 # All of it under water: how much of it is in the channel is the same at every level, so each way of
@@ -836,20 +859,17 @@ def _sides_connected(stations, elevations, n0, center, step, levels, first, bank
                 in_channel = _in_channel(divided, bank, d_in, d_out, width, rise, 1.0)
                 if in_channel == 1.0 or in_channel == 0.0:
                     q0 = 0 if in_channel == 1.0 else 4
+                    _add_covered(levels[full:], out[q0, full:], out[q0 + 3, full:], z_in, z_out, width, length, n0[j],
+                                 k_decay, shallow_factor, deep_factor)
                     for i in range(full, m):
-                        depth_in, depth_out = levels[i] - z_in, levels[i] - z_out
-                        depth = 0.5 * (depth_in + depth_out)
-                        n_15 = n_15_fixed if constant_n and depth == depth else                             _scaled_n_15(n0[j], depth, k_decay, shallow_factor, deep_factor)  # noqa: PLR0124
-                        out[i, q0] += width * 1.0 * (depth_in + depth_out) / 2
-                        out[i, q0 + 1] += 1.0 * length
-                        out[i, q0 + 2] += width * 1.0
-                        out[i, q0 + 3] += 1.0 * length * n_15
+                        out[q0 + 1, i] += length
+                        out[q0 + 2, i] += width
                 else:
                     for i in range(full, m):
                         sums = _segment_sums(levels[i], z_in, z_out, d_in, d_out, width, rise, length, divided, bank,
                                              n0[j], n_15_fixed, constant_n, k_decay, shallow_factor, deep_factor)
                         for q in range(8):
-                            out[i, q] += sums[q]
+                            out[q, i] += sums[q]
 
         j = o
         z_in, d_in = z_out, d_out
@@ -859,11 +879,11 @@ def _sides_connected(stations, elevations, n0, center, step, levels, first, bank
         if connect[end] < levels[i] and depth_end > 0.0:
             n_15 = _scaled_n_15(n0[end], 0.5 * depth_end, k_decay, shallow_factor, deep_factor)
             if divided:
-                out[i, 5] += depth_end
-                out[i, 7] += depth_end * n_15
+                out[5, i] += depth_end
+                out[7, i] += depth_end * n_15
             else:
-                out[i, 1] += depth_end
-                out[i, 3] += depth_end * n_15
+                out[1, i] += depth_end
+                out[3, i] += depth_end * n_15
 
 
 @njit(cache=True, error_model="numpy")
@@ -1097,8 +1117,9 @@ def _check_slope_factor(slope_factor: float) -> float:
     return slope_factor
 
 
+@lru_cache(maxsize=8)
 def _check_roughness(roughness: DepthRoughness) -> tuple[float, float, float]:
-    """The parameters as floats, checked."""
+    """The parameters as floats, checked: once, as a run asks a dozen times a cell for the same ones."""
     k_decay, shallow_factor, deep_factor = (float(v) for v in roughness)
     if not (math.isfinite(shallow_factor) and shallow_factor >= 1.0):
         raise ValueError(f"shallow_factor must be finite and >= 1, not {shallow_factor!r}.")

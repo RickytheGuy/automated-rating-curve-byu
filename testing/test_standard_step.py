@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import geopandas as gpd
+import networkx as nx
 import numpy as np
 import pandas as pd
 import pytest
@@ -16,13 +18,18 @@ from test_pipeline import write_channel
 
 from arc import pipeline
 from arc.config import Configs
-from arc.outputs.rating_curves import WSE, Q
+from arc.outputs.rating_curves import WSE, Q, RatingCurves
 from arc.standard_step import (
     EXPANSION,
     FLOW_POWER,
+    LEVELS,
     G,
     HydraulicTable,
     _eddy_ends,
+    _march,
+    _packed,
+    _started_tables,
+    apply_standard_step,
     flows_for,
     flows_for_cells,
     step_up,
@@ -191,15 +198,16 @@ def shares(n: int) -> np.ndarray:
 
 
 def test_the_flows_are_shares_of_the_maximum_and_the_baseflow_is_one_of_them() -> None:
-    """N - 1 shares of the maximum flow, crowded towards the small flows, and one just below the baseflow, in order,
-    whichever shares it falls between; without a baseflow below the maximum flow, N shares."""
+    """N - 1 shares of the maximum flow, crowded towards the small flows, and the baseflow, in order, whichever
+    shares it falls between and however small it is; without a baseflow below the maximum flow, N shares."""
     assert FLOW_POWER > 1.0
     np.testing.assert_allclose(flows_for(10.0, 0.0, 5), 10.0 * shares(5))
     np.testing.assert_allclose(flows_for(10.0, 12.0, 5), 10.0 * shares(5))
-    np.testing.assert_allclose(flows_for(10.0, 10.001, 5), 10.0 * shares(5))  # just below it is the maximum
-    for baseflow in (0.5, 1.5, 3.0, 8.0, 9.9995):
+    np.testing.assert_allclose(flows_for(10.0, 10.0, 5), 10.0 * shares(5))
+    for baseflow in (0.0002, 0.5, 1.5, 3.0, 8.0, 9.9995):
         flows = flows_for(10.0, baseflow, 5)
-        np.testing.assert_allclose(flows, np.sort(np.append(10.0 * shares(4), baseflow - 0.001)))
+        np.testing.assert_allclose(flows, np.sort(np.append(10.0 * shares(4), baseflow)))
+        assert baseflow in flows  # to the bit, so that what is read at it is its own row's
         assert flows.size == 5 and flows[-1] == 10.0 and np.all(np.diff(flows) > 0)
 
     np.testing.assert_allclose(flows_for(10.0, 3.0, 1), [10.0])  # one flow: the maximum
@@ -228,6 +236,36 @@ def test_the_flows_crowd_where_the_old_ones_left_a_gap_above_the_baseflow() -> N
     assert above - 0.999 < 100.0 * 2 / 15 / 3
 
 
+def test_a_march_on_tables_worked_out_as_far_up_as_it_looks_is_the_one_on_whole_tables() -> None:
+    """Each table's hydraulics are worked out only up to where the march needs them: its water, energy and flags are
+    those of tables worked out to their tops, bit for bit, over rough beds whose tables aren't all in order, with
+    little water below and with more than the tables reach."""
+    rng = np.random.default_rng(4)
+    count, none = 40, (None, None, None)
+    offsets = np.arange(-30, 31, dtype=np.float64)
+    tables = []
+    for m in range(count):
+        ground = 100.0 + 0.004 * (count - m) + 0.15 * np.abs(offsets) + rng.uniform(0.0, 1.5, offsets.size)
+        ground[[0, -1]] = 200.0
+        tables.append(HydraulicTable(XSection(ground, np.full(offsets.size, N), 1.0), 103.0 + rng.uniform(0.0, 2.0)))
+    levels, alpha, area, conveyance, *sections = _packed(tables)
+    flows = np.tile(np.geomspace(0.5, 120.0, 9), (count, 1))
+    rest = (np.zeros(flows.shape, np.bool_), np.full(count, math.nan), np.full(count - 1, 25.0),
+            _eddy_ends(25.0 * np.arange(count), 100.0), 1.0)
+    parameters = tables[0].parameters
+    for start in (100.8, 103.0, 109.0):
+        water = np.full(9, start)
+        whole_out, out = np.zeros((count, 9, 5)), np.zeros((count, 9, 5))
+        whole = _march(levels, alpha, area, conveyance, *sections, *parameters, flows, water, *rest, whole_out)
+        started = _started_tables(levels, np.full(count, 3), *sections, *parameters, *none)
+        lazy = _march(levels, *started[:3], *sections, *parameters, flows, water, *rest, out, *none, started[3])
+        for a, b in zip(whole[:4], lazy[:4]):
+            np.testing.assert_array_equal(b, a)
+        np.testing.assert_array_equal(out, whole_out)
+        if start < 101.0:
+            assert started[3][:, 0].min() < LEVELS  # and it worked out less
+
+
 # --- The synthetic channel ------------------------------------------------------------------------------------------
 
 
@@ -244,9 +282,9 @@ def normal_wse(col: int, q: float) -> float:
 
 def test_with_nothing_backing_it_up_the_water_is_at_normal_depth(tmp_path: Path) -> None:
     """Reach 12 is the outlet, and its cross sections and slope are all alike: uniform flow. Its rating curves are
-    rewritten at N - 1 shares of its maximum flow and one just below its baseflow, with the water at normal depth."""
+    rewritten at N - 1 shares of its maximum flow and its baseflow, with the water at normal depth."""
     results = run_channel(tmp_path)
-    flows = np.sort(np.append(channel.Q_MAX[12] * shares(channel.INCREMENTS - 1), channel.BASEFLOW[12] - 0.001))
+    flows = np.sort(np.append(channel.Q_MAX[12] * shares(channel.INCREMENTS - 1), channel.BASEFLOW[12]))
 
     for k in np.flatnonzero(results.cells.reaches == 12):
         increments = results.curves.increments[k]
@@ -322,6 +360,28 @@ def test_a_reach_whose_neighbours_have_no_flows_is_marched_from_its_downstream_e
     assert wse[0, top] > normal_wse(first_col, channel.Q_MAX[11]) + 0.1
 
 
+def test_a_cell_without_a_rating_curve_keeps_its_place_in_the_order() -> None:
+    """A stream runs along a row to column 12, turns, and runs back to column 0 three rows further down, but two at
+    column 4. Without curves at the bend, the nearest cells either side of the gap are those at column 4, and the water
+    was taken from there up both ways at once, to and fro between the two rows."""
+    rows = np.concatenate((np.zeros(13), [1, 2], np.where(np.arange(12, -1, -1) == 4, 2, 3))).astype(int)
+    cols = np.concatenate((np.arange(13), [13, 13], np.arange(12, -1, -1)))
+    n, bend = rows.size, cols >= 12
+    beds = 120.0 - 0.5 * np.arange(n)
+    sections = [SimpleNamespace(xs=rectangle(bed), usable=not out) for bed, out in zip(beds, bend)]
+    curves = RatingCurves.empty(n, 3)
+    flow, baseflow = np.full(n, FLOW), np.zeros(n)
+    curves.increments[:, :, Q] = np.where(bend[:, None], np.nan, flows_for_cells(flow, baseflow, 3))
+    curves.increments[:, :, WSE] = np.where(bend[:, None], np.nan, beds[:, None] + 2.0)
+
+    apply_standard_step(nx.DiGraph([(1, 2)]), rows, cols, np.ones(n, dtype=int), sections, np.full(n, 0.05), flow,
+                        baseflow, curves, 10.0, 10.0, outlets={1: (3, -1)})
+
+    wse = curves.increments[~bend, -1, WSE]
+    assert np.all(np.diff(wse) < 0.0)
+    np.testing.assert_allclose(wse - beds[~bend], wse[-1] - beds[-1], atol=0.2)
+
+
 @pytest.mark.parametrize("q_max_12", [channel.Q_MAX[12], 0.6 * channel.Q_MAX[11]])
 def test_a_reach_above_one_without_flows_is_an_outlet_no_higher_than_the_water_below(tmp_path: Path,
                                                                                    q_max_12: float) -> None:
@@ -386,7 +446,7 @@ def test_up_to_its_baseflow_the_water_is_held_at_the_level_its_channel_was_carve
         level = section.baseflow_level
         assert level == section.bank_elevation
         q, wse = held.curves.increments[k, :, Q], held.curves.increments[k, :, WSE]
-        at_baseflow = np.isclose(q, baseflow - 0.001, rtol=0.0, atol=1e-9)
+        at_baseflow = np.isclose(q, baseflow, rtol=0.0, atol=1e-9)
         assert at_baseflow.sum() == 1
         assert np.all(wse[q <= baseflow] <= level + 1e-9)
         assert np.all(np.diff(wse) >= 0.0)
@@ -409,3 +469,19 @@ def test_the_standard_step_is_off_by_default_and_needs_the_stream_network() -> N
     assert Configs.from_mapping(inputs).standard_step is False
     with pytest.raises(ValueError, match="standard step needs the stream network"):
         Configs.from_mapping({**inputs, "Standard_Step": True})
+
+
+def test_a_cross_section_whose_water_spills_over_a_bank_carries_the_maximum_flow(tmp_path: Path) -> None:
+    """On the plateau, carved a cell wide up to banks above it, the water spills at the brim far below the maximum
+    flow: the step works its water out again, up to the maximum flow and no lower than the brim."""
+    inputs = {**channel.with_max_flows_above_bankfull(channel.write_channel_and_plateau(tmp_path)),
+              "BATHY_Out_File": str(tmp_path / "bathy.tif"), "Bathy_Use_Banks": True,
+              "Bathy_Bankless_Max_Baseflow": 0}
+    alone = pipeline.run(Configs.from_mapping(inputs), quiet=True)
+    linked = pipeline.run(Configs.from_mapping({**inputs, "Standard_Step": True}), quiet=True)
+    plateau = np.flatnonzero(alone.cells.comids == 31)
+
+    assert (alone.curves.increments[plateau, -1, Q] < 0.5 * linked.max_flow[plateau]).all()
+    np.testing.assert_allclose(linked.curves.increments[plateau, -1, Q], linked.max_flow[plateau])
+    assert (np.diff(linked.curves.increments[plateau][:, :, WSE], axis=1) >= 0).all()
+    assert (linked.curves.increments[plateau, -1, WSE] >= alone.curves.increments[plateau, -1, WSE] - 1e-6).all()

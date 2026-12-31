@@ -11,7 +11,8 @@ stream cell, to the bed. And the cross section gets the channel's exact profile 
 hydraulics: the ground outside the banks, the channel's corners between them, and the ground running straight from
 each bank's top out to the first ordinate beyond it.
 
-Without bank elevations (Bathy_Use_Banks) the reference level is the stream cell's elevation, and the channel only ever lowers the
+Without bank elevations (Bathy_Use_Banks) the reference level is the stream cell's elevation, or that of the ground just past
+the channel's banks where it is lower, so that the baseflow stays between them (held_level), and the channel only ever lowers the
 ground. With bank elevations the reference level is the bank elevation given, and the channel sets the ground whether that raises
 or lowers it.
 
@@ -329,8 +330,8 @@ def _carved_depth(ground, mannings_n, spacing, left, right, reference, trapezoid
 
 def carved_depth(xs: XSection, banks: Banks, q: float, slope: float, guess: float, *, trapezoid_height: float,
                  roughness: DepthRoughness | None = None, slope_factor: float = 1.0,
-                 bank_elevation: float | None = None, divide: Banks | None = None) -> float:
-    """How deep to carve the channel (as carve_channel would, with these banks and bank_elevation) for the cross
+                 bank_elevation: float | None = None, divide: Banks | None = None, level: float | None = None) -> float:
+    """How deep to carve the channel (as carve_channel would, with these banks, bank_elevation and level) for the cross
     section to carry q at its reference level in its channel, by the hydraulics the rating curves use: the carved
     profile, Manning's n varying with depth as roughness says, and slope_factor. The channel is the part between
     the banks the hydraulics divide it at, as arc.bathymetry.set_bank_distances gives them: `divide` if given (with
@@ -345,7 +346,7 @@ def carved_depth(xs: XSection, banks: Banks, q: float, slope: float, guess: floa
     carved = banks if banks.valid else single_cell_banks(xs)
     spacing = float(xs.ordinate_distance)
     elevations = np.asarray(xs.elevations, dtype=np.float64)
-    reference = float(elevations[elevations.size // 2]) if bank_elevation is None else float(bank_elevation)
+    reference = _reference(elevations, bank_elevation, level)
     if not (carved.valid and math.isfinite(reference) and carved.left > 1e-9 * spacing
             and carved.right > 1e-9 * spacing and xs.mannings_n.size == elevations.size):
         return guess
@@ -353,9 +354,79 @@ def carved_depth(xs: XSection, banks: Banks, q: float, slope: float, guess: floa
     hydraulic = banks if divide is None else divide
     left_bank, right_bank = (float(hydraulic.left), float(hydraulic.right)) if hydraulic.valid else (-1.0, -1.0)
     target = log(q / (math.sqrt(slope) * _check_slope_factor(slope_factor)))
-    return float(_carved_depth(elevations, np.asarray(xs.mannings_n, dtype=np.float64), spacing, float(carved.left),
-                               float(carved.right), reference, trapezoid_height, bank_elevation is None, left_bank,
-                               right_bank, *_parameters(roughness), target, float(guess), _threads_of(xs)))
+    threads = _threads_of(xs)
+    # The search makes the profile again at every depth it tries: of what the water at the reference level can reach alone
+    farthest = max(carved.left, carved.right, left_bank, right_bank, float(np.abs(threads).max(initial=0.0)))
+    cut = elevations.size // 2 - _half_wetted(elevations, reference, math.floor(farthest / spacing) + 2)
+    within = slice(cut, elevations.size - cut)
+    return float(_carved_depth(elevations[within], np.asarray(xs.mannings_n, dtype=np.float64)[within], spacing,
+                               float(carved.left), float(carved.right), reference, trapezoid_height,
+                               bank_elevation is None, left_bank, right_bank, *_parameters(roughness), target,
+                               float(guess), threads))
+
+
+@njit(cache=True, error_model="numpy")
+def _half_wetted(elevations, reference, least):
+    """How many ordinates either side of the stream cell the water at a reference level needs, of a cross section carved
+    no more than `least` ordinates out: on each side, out to the first at or above the level from there on, where the
+    water stops however long the cross section is, or all of them."""
+    center = elevations.size // 2
+    needed = min(least, center)
+    for step in (-1, 1):
+        k = min(least, center)
+        while k < center and not elevations[center + step * k] >= reference:
+            k += 1
+        needed = max(needed, k)
+
+    return needed
+
+
+def _reference(elevations: np.ndarray, bank_elevation: float | None, level: float | None) -> float:
+    """The channel's reference level: its bank elevation, or without one the level given, or the stream cell's."""
+    if bank_elevation is not None:
+        return float(bank_elevation)
+    return float(elevations[elevations.size // 2]) if level is None else float(level)
+
+
+def spill_level(xs: XSection, banks: Banks) -> float:
+    """The level above which water in a channel between these banks, and in the cross section's threads, leaves them: the
+    lowest of the first ordinates past each bank and each thread's edges (the channel is a cell wide without valid
+    banks). Infinite where none is on the cross section."""
+    if not banks.valid:
+        banks = single_cell_banks(xs)
+        if not banks.valid:
+            return math.inf
+
+    elevations = xs.elevations
+    _, spacing = elevations.size // 2, float(xs.ordinate_distance)
+    first, last, _ = _ordinate_range(elevations.size, spacing, float(banks.left), float(banks.right))
+    beside = [first - 1, last + 1]
+    levels = [float(elevations[k]) for k in beside if 0 <= k < elevations.size]
+    return min(levels + [thread_level(xs, low, high) for low, high in _threads_of(xs)], default=math.inf)
+
+
+def thread_level(xs: XSection, low: float, high: float) -> float:
+    """The level above which water in a thread between these stations leaves it: the lower of the first ordinates past
+    its edges. Infinite where neither is on the cross section."""
+    elevations = xs.elevations
+    center, spacing = elevations.size // 2, float(xs.ordinate_distance)
+    tolerance = 1e-9 * spacing
+    beside = center + math.ceil((low - tolerance) / spacing) - 1, center + math.floor((high + tolerance) / spacing) + 1
+    return min((float(elevations[k]) for k in beside if 0 <= k < elevations.size), default=math.inf)
+
+
+def lowest_ground(xs: XSection, low: float, high: float) -> float:
+    """The lowest ordinate between these stations; infinite for none."""
+    center, spacing = xs.elevations.size // 2, float(xs.ordinate_distance)
+    first = max(center + math.ceil(low / spacing - 1e-9), 0)
+    return float(np.min(xs.elevations[first:max(center + math.floor(high / spacing + 1e-9) + 1, 0)], initial=math.inf))
+
+
+def held_level(xs: XSection, banks: Banks) -> float:
+    """The level a channel between these banks is carved below: its stream cell's elevation, or its spill level where
+    that is lower. A stream cell can stand above the ground beside it, as where its line runs along a slope or past a
+    bend, and a baseflow at its level would run off over that."""
+    return min(float(xs.elevations[xs.elevations.size // 2]), spill_level(xs, banks))
 
 
 def _threads_of(xs: XSection) -> np.ndarray:
@@ -364,7 +435,8 @@ def _threads_of(xs: XSection) -> np.ndarray:
 
 
 def carve_channel(xs: XSection, banks: Banks, depth: float, *, trapezoid_height: float,
-                  bank_elevation: float | None = None, keep_ground: bool = False) -> np.ndarray:
+                  bank_elevation: float | None = None, keep_ground: bool = False,
+                  level: float | None = None) -> np.ndarray:
     """Carve a channel depth below its reference level into the cross section (see the notes above): set the
     ordinates between its banks, and give the cross section the channel's exact profile. With keep_ground, the
     cross section keeps the ordinates as they were before its first carve, and the banks of its last
@@ -376,13 +448,12 @@ def carve_channel(xs: XSection, banks: Banks, depth: float, *, trapezoid_height:
     """
     trapezoid_height = _check_trapezoid_height(trapezoid_height)
     elevations = xs.elevations
-    center = elevations.size // 2
     spacing = float(xs.ordinate_distance)
     changed = np.zeros(elevations.size, dtype=bool)
     if xs.mannings_n.size != elevations.size:
         raise ValueError("Carving a channel needs the cross section's Manning's n, for its profile.")
     
-    reference = float(elevations[center]) if bank_elevation is None else float(bank_elevation)
+    reference = _reference(elevations, bank_elevation, level)
     if not (math.isfinite(depth) and math.isfinite(reference)):
         return changed
     

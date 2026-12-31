@@ -425,6 +425,24 @@ def test_the_carved_channel_carries_the_baseflow_at_its_level_by_the_rating_curv
         assert depth > constant_n
 
 
+def test_a_depth_is_worked_out_on_no_more_of_the_cross_section_than_the_water_reaches() -> None:
+    """The search for the depth reads the ground as far as the water at its level can reach alone, whatever is beyond:
+    a floodplain kilometres wide past the levees changes nothing, and isn't looked at."""
+    from arc.bathymetry.channel import _half_wetted, carved_depth
+
+    rng = np.random.default_rng(6)
+    for _ in range(50):
+        side = np.concatenate([rng.uniform(0.0, 1.0, 20), [4.0], rng.uniform(-3.0, 6.0, 3000)])
+        wide = make_section(np.concatenate([side[::-1], [0.0], side]))
+        center = wide.elevations.size // 2
+        narrow = make_section(wide.elevations[center - 21:center + 22])
+        banks = banks_for_width(wide, float(rng.uniform(4.0, 16.0)))
+        level, q = float(rng.uniform(1.0, 2.0)), float(rng.uniform(1.0, 30.0))
+        assert _half_wetted(wide.elevations, level, 5) == 21
+        depths = [carved_depth(xs, banks, q, SLOPE, 1.0, trapezoid_height=0.2, level=level) for xs in (wide, narrow)]
+        assert depths[0] == depths[1]
+
+
 def test_no_baseflow_is_no_depth_and_no_slope_no_answer() -> None:
     xs = channel_and_floodplains()
     banks = find_banks(xs)
@@ -874,5 +892,5 @@ def test_burns_keeps_only_the_ordinates_it_burns() -> None:
     finally:
         tracemalloc.stop()
 
-    assert [len(kept[-1]) for kept in (burns._cells, burns._elevations, burns._centres)] == [9, 9, 9]
+    assert [len(kept[-1]) for kept in (burns._cells, burns._elevations, burns._kinds)] == [9, 9, 9]
     assert held < 10_000  # not the 17 MB of a whole cross section's cells, elevations and centres

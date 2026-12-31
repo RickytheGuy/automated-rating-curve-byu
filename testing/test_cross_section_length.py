@@ -190,6 +190,22 @@ def test_a_trimmed_cross_section_extended_is_the_untrimmed_one(carved: bool) -> 
         assert not resampler.extend(trimmed, 10**6)  # no further than before it was trimmed
 
 
+def test_a_trimmed_cross_section_holds_its_bank_tops() -> None:
+    """Without Bathy_Use_Banks the hydraulics divide it there, though they can be past the first ground above the level
+    it's trimmed to and the water's edges the carve fills: the ground at them has to be the untrimmed one's. Banks that
+    aren't valid may still give way to them, once the bathymetry has given the channel a width."""
+    dem = terrain()
+    grid = pipeline.Grid(None, dem, np.zeros(dem.shape, np.int64), np.full(dem.shape, 10, np.uint8), 1.0, 1.1)
+    section = section_at(grid, 45, 50, 0.3, 120.0)
+    section.banks = Banks("", math.nan, math.nan, math.nan, math.nan, False, False)
+    section.bank_tops = Banks("width_to_depth_ratio", 21.3, 1.5, 104.0, 100.0, False, True)
+    pipeline.trim_section(section, section.dem_low_point - 1.0)
+    assert section.xs.elevations.size // 2 * section.xs.ordinate_distance >= 21.3
+    section.bank_tops = None
+    pipeline.trim_section(section, section.dem_low_point - 1.0)
+    assert section.xs.elevations.size // 2 * section.xs.ordinate_distance < 6.0
+
+
 def test_a_cross_section_reaches_above_water_once_it_rises_above_it_on_both_sides() -> None:
     xs = XSection(np.array([104.0, 99.0, 103.0, 100.0, 101.0, 102.0, 105.0]), np.full(7, 0.03), 1.0)
     section = pipeline.Section(xs, 0, 0, 0.0, 0.0, np.zeros(7, np.intp), np.zeros(7, np.intp), 1, 100.0,
@@ -237,7 +253,9 @@ def test_trimmed_cross_sections_give_the_untrimmed_results(tmp_path: Path, monke
     channel with bumps, the results are the untrimmed cross sections', both as the trimming estimates what the steps
     need and when it trims to almost nothing, so that every step has to extend them."""
     monkeypatch.setattr(pipeline, "TRIM_MARGIN", margin)
-    monkeypatch.setattr(pipeline, "TRIM_CARVING", 0.0 if margin < 0 else pipeline.TRIM_CARVING)
+    if margin < 0:
+        monkeypatch.setattr(pipeline, "FIRST_SAMPLE_HEIGHT", 0.0)
+        monkeypatch.setattr(pipeline, "THREAD_REACH", 0.0)
     inputs = {**channel.write_oblique_channel(tmp_path, roughness=0.3), "Degree_Manip": 20, "Degree_Interval": 5,
               "Standard_Step": True,
               "BATHY_Out_File": str(tmp_path / "bathy.tif"), "Bathy_Use_Banks": use_banks,

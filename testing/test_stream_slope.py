@@ -300,8 +300,8 @@ def test_the_local_average_reaches_as_far_downstream_as_upstream() -> None:
 
 
 @pytest.mark.parametrize(("drop", "expected"), [(0.0, MIN_SLOPE), (0.5 * MIN_SLOPE * CELL, MIN_SLOPE),
-                                                 (2e-5 * CELL, 2e-5), (100.0, 0.5)])
-def test_local_averages_are_kept_between_0p00001_and_0p5(drop: float, expected: float) -> None:
+                                                 (2 * MIN_SLOPE * CELL, 2 * MIN_SLOPE), (100.0, 0.5)])
+def test_local_averages_are_kept_between_the_least_slope_and_0p5(drop: float, expected: float) -> None:
     rows, cols = np.array([0, 0]), np.array([0, 1])
     z = np.array([100.0, 100.0 - drop])
 
@@ -502,7 +502,7 @@ def test_each_line_is_through_the_cells_nearest_along_the_stream_as_many_at_the_
         assert slopes[i] == pytest.approx(expected, rel=1e-9)
 
 
-def test_fitted_slopes_are_kept_between_0p00001_and_0p5() -> None:
+def test_fitted_slopes_are_kept_between_the_least_slope_and_0p5() -> None:
     stations = straight_reach(41)
     z = 100.0 - 0.001 * stations
     z[36:] = z[35] + 0.002 * (stations[36:] - stations[35])  # rising against the reach's fall at its end
@@ -512,6 +512,19 @@ def test_fitted_slopes_are_kept_between_0p00001_and_0p5() -> None:
 
     assert slopes[-1] == MIN_SLOPE and 0.0005 < reach_slope < 0.001
     assert (cliff_slopes == 0.5).all() and cliff_reach_slope == 0.5
+
+
+def test_the_least_slope_is_near_a_big_rivers_where_the_dem_flattens_it_into_terraces() -> None:
+    """A river falling 5 cm a kilometre, as a DEM that rounds its water to half a metre shows it: nearly every cell is
+    on a level terrace and takes the least slope, at which a wide channel's normal depth (as slope^-0.3) is within
+    10% of the river's own. At a least slope of 1e-5 it was 1.6 times as deep."""
+    stations = 30.0 * np.arange(1500)
+    terraces = np.round((100.0 - 5e-5 * stations) * 2.0) / 2.0
+
+    slopes, _ = local_fit_slopes(terraces, stations, 1)
+
+    assert np.mean(slopes == MIN_SLOPE) > 0.95
+    assert (np.median(slopes) / 5e-5) ** -0.3 == pytest.approx(1.0, abs=0.1)
 
 
 def test_cells_without_an_elevation_are_left_out_of_the_lines() -> None:
@@ -659,7 +672,7 @@ def test_a_line_in_parts_uses_the_longest_part_and_its_share_of_the_length() -> 
     assert end_point_slope(line, 200.0, end_point_dem(), GEOTRANSFORM) == pytest.approx(8.0 / 160.0)
 
 
-def test_the_end_point_slope_is_at_least_0p00001() -> None:
+def test_the_end_point_slope_is_at_least_the_least_slope() -> None:
     line = LineString([(5.0, 95.0), (95.0, 95.0)])
     dem = np.full((10, 10), 50.0)
 

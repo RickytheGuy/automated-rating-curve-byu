@@ -110,6 +110,59 @@ def _interpolate(raster, x, y):
 
 
 @njit(cache=True, error_model="numpy")
+def on_raster(x0, y0, cos, sin, spacing, k, dx, dy, rows, cols):
+    """Whether the ordinate k spacings along a line (sample_line) is on a raster rows by cols, as _interpolate tells."""
+    distance = spacing * k
+    x, y = x0 + cos * distance / dx, y0 + sin * distance / dy
+    return 0.0 <= x <= cols - 1 and 0.0 <= y <= rows - 1
+
+
+BLOCK = 64  # ordinates sampled together (sample_line)
+
+
+@njit(cache=True, error_model="numpy")
+def sample_line(raster, x0, y0, cos, sin, spacing, first, dx, dy, out):
+    """Fill out with a raster's values (_interpolate's, bit for bit) at the ordinates first, first + 1, ... spacings
+    along a line from column x0, row y0 in the direction (cos, sin). The line crosses the raster once, so only its ends
+    are looked at for whether they're on it; the ordinates between are worked out a block at a time, in loops the
+    compiler does several ordinates of at once, which takes a quarter of the time of one by one."""
+    rows, cols = raster.shape
+    begin, end = 0, out.size
+    while begin < end and not on_raster(x0, y0, cos, sin, spacing, first + begin, dx, dy, rows, cols):
+        out[begin] = OFF_RASTER_ELEVATION
+        begin += 1
+    while end > begin and not on_raster(x0, y0, cos, sin, spacing, first + end - 1, dx, dy, rows, cols):
+        end -= 1
+        out[end] = OFF_RASTER_ELEVATION
+    if begin == end:
+        return
+
+    # As _corners has them: the cell above and left of each ordinate, but on the last two rows and columns, and weights
+    last_c, last_r = np.int32(max(cols - 2, 0)), np.int32(max(rows - 2, 0))
+    right, down = (1 if cols > 1 else 0), (cols if rows > 1 else 0)
+    cells = raster.ravel()
+    work = np.empty((6, BLOCK))
+    wx, wy, a, b, c, d = work[0], work[1], work[2], work[3], work[4], work[5]
+    at = np.empty((2, BLOCK), np.int32)
+    at_c, at_r = at[0], at[1]
+    for start in range(begin, end, BLOCK):
+        values = out[start:min(start + BLOCK, end)]
+        for i in range(values.size):
+            distance = spacing * float(first + start + i)
+            x, y = x0 + cos * distance / dx, y0 + sin * distance / dy
+            at_c[i], at_r[i] = min(np.int32(x), last_c), min(np.int32(y), last_r)
+            wx[i], wy[i] = 1.0 - (x - at_c[i]), 1.0 - (y - at_r[i])
+
+        for i in range(values.size):
+            k = np.int64(at_r[i]) * cols + np.int64(at_c[i])
+            a[i], b[i], c[i], d[i] = cells[k], cells[k + right], cells[k + down], cells[k + down + right]
+
+        for i in range(values.size):
+            wx1, wy1 = 1.0 - wx[i], 1.0 - wy[i]
+            values[i] = a[i] * wy[i] * wx[i] + b[i] * wy[i] * wx1 + c[i] * wy1 * wx[i] + d[i] * wy1 * wx1
+
+
+@njit(cache=True, error_model="numpy")
 def _class_value(classes, water, lookup, water_value, r, c):
     return water_value if water[r, c] else lookup[classes[r, c]]
 
@@ -164,32 +217,41 @@ def ordinates_above(raster, row, col, stream_direction, cross_section_length, dx
 
 
 @njit(cache=True, error_model="numpy")
-def sample_above(raster, row, col, stream_direction, cross_section_length, dx, dy, height, like=None):
+def sample_above(raster, row, col, stream_direction, cross_section_length, dx, dy, height, like=None,
+                 lower_height=np.inf, lower_from=np.inf):
     """sample_elevations of the cross section cut to the ordinates either side ordinates_above says it needs (at least
-    one): the same elevations and spacing, with each ordinate sampled once."""
+    one): the same elevations and spacing, with each ordinate sampled once. From lower_from metres out, an ordinate more
+    than lower_height above the centre is enough."""
     cos, sin, spacing, half = _ordinates(stream_direction, cross_section_length, dx, dy)
     room = max(half, 1)
     values = np.empty(2 * room + 1, _values_like(raster, like).dtype)
-    values[room] = _interpolate(raster, col + cos * (spacing * 0) / dx, row + sin * (spacing * 0) / dy)
+    x0, y0 = float(col), float(row)
+    sample_line(raster, x0, y0, cos, sin, spacing, 0, dx, dy, values[room:room + 1])
     sampled = np.zeros(2, np.int64)  # out to where on each side
+    needed = 1
     for side in range(2):
         step = 2 * side - 1
         k = 0
-        while k < half:
-            k += 1
-            distance = spacing * (step * k)
-            values[room + step * k] = _interpolate(raster, col + cos * distance / dx, row + sin * distance / dy)
-            if values[room + step * k] - values[room] > height:
-                break
+        enough = False
+        while k < half and not enough:
+            count = min(BLOCK, half - k)
+            first = k + 1 if side else -k - count
+            sample_line(raster, x0, y0, cos, sin, spacing, first, dx, dy, values[room + first:room + first + count])
+            sampled[side] = k + count
+            for _ in range(count):
+                k += 1
+                rise = values[room + step * k] - values[room]
+                if rise > height or (rise > lower_height and spacing * k >= lower_from):
+                    enough = True
+                    break
 
-        sampled[side] = k
+        needed = max(needed, k)
 
-    needed = max(sampled[0], sampled[1], 1)
     for side in range(2):
-        step = 2 * side - 1
-        for k in range(sampled[side] + 1, needed + 1):
-            distance = spacing * (step * k)
-            values[room + step * k] = _interpolate(raster, col + cos * distance / dx, row + sin * distance / dy)
+        count = needed - sampled[side]
+        if count > 0:
+            first = sampled[side] + 1 if side else -needed
+            sample_line(raster, x0, y0, cos, sin, spacing, first, dx, dy, values[room + first:room + first + count])
 
     return values[room - needed:room + needed + 1].copy(), spacing
 
@@ -210,11 +272,22 @@ def sample_elevations(dem, row, col, stream_direction, cross_section_length, dx,
     for compiled code. like, an array, stores the elevations in its type instead of the DEM's (see _values_like)."""
     cos, sin, spacing, half = _ordinates(stream_direction, cross_section_length, dx, dy)
     elevations = np.empty(2 * half + 1, _values_like(dem, like).dtype)
-    for k in range(-half, half + 1):
-        distance = spacing * k
-        elevations[k + half] = _interpolate(dem, col + cos * distance / dx, row + sin * distance / dy)
-
+    sample_line(dem, float(col), float(row), cos, sin, spacing, -half, dx, dy, elevations)
     return elevations, spacing
+
+
+@njit(cache=True, error_model="numpy")
+def sample_beyond(raster, row, col, stream_direction, cross_section_length, dx, dy, beyond, like=None):
+    """The ordinates of sample_elevations more than `beyond` ordinates out from the centre: those on the left, then
+    those on the right, each side's from left to right."""
+    cos, sin, spacing, half = _ordinates(stream_direction, cross_section_length, dx, dy)
+    added = max(half - beyond, 0)
+    values = np.empty((2, added), _values_like(raster, like).dtype)
+    for side in range(2):
+        sample_line(raster, float(col), float(row), cos, sin, spacing, beyond + 1 if side else -half, dx, dy,
+                    values[side])
+
+    return values[0], values[1]
 
 
 @njit(cache=True, error_model="numpy")
