@@ -1037,6 +1037,14 @@ def _started_tables(levels, counts, stations, elevations, mannings_n, starts, ce
     return alpha, area, conveyance, filled
 
 
+def _packed(tables: list[HydraulicTable]) -> tuple:
+    """A reach's tables and cross sections as _march takes them: the tables' levels, alpha, area and conveyance, a row
+    for each, then the cross sections (_packed_sections)."""
+    return (np.array([table.levels for table in tables]), np.array([table.alpha for table in tables]),
+            np.array([table.area for table in tables]), np.array([table.conveyance for table in tables]),
+            *_packed_sections([table.section for table in tables]))
+
+
 def _packed_sections(sections: list[tuple]) -> tuple:
     """Cross sections (each its profile and banks, HydraulicTable.section) as _march takes them: the profiles' stations,
     elevations and Manning's n end to end, where each starts, and each one's centre and banks."""
