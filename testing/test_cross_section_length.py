@@ -13,7 +13,13 @@ import test_pipeline as channel
 from numba import njit
 
 from arc import pipeline
-from arc.bathymetry import Banks, carve_channel, ordinate_cells, set_in_bank_roughness
+from arc.bathymetry import (
+    Banks,
+    banks_for_width,
+    carve_channel,
+    ordinate_cells,
+    set_in_bank_roughness,
+)
 from arc.config import Configs
 from arc.hydraulics import top_widths
 from arc.xsection.orientation import (
@@ -204,6 +210,19 @@ def test_a_trimmed_cross_section_holds_its_bank_tops() -> None:
     section.bank_tops = None
     pipeline.trim_section(section, section.dem_low_point - 1.0)
     assert section.xs.elevations.size // 2 * section.xs.ordinate_distance < 6.0
+
+
+def test_a_given_width_s_banks_are_the_same_on_a_longer_cross_section() -> None:
+    """Near a wall on one side, the other takes the rest of the width, alike whatever the ordinates beyond it."""
+    rng = np.random.default_rng(5)
+    for spacing, width in zip(rng.uniform(5.0, 45.0, 200), rng.uniform(40.0, 160.0, 200)):
+        banks = []
+        for half in (40, 57, 311):
+            elevations = np.full(2 * half + 1, 100.0)
+            elevations[half + 2:] = OFF_RASTER_ELEVATION  # one ordinate on the right
+            banks.append(banks_for_width(XSection(elevations, np.empty(0), float(spacing)), float(width)))
+        assert banks[0] == banks[1] == banks[2]
+        assert banks[0].top_width == pytest.approx(width)
 
 
 def test_a_cross_section_reaches_above_water_once_it_rises_above_it_on_both_sides() -> None:

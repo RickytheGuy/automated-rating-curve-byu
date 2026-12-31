@@ -9,6 +9,7 @@ from test_pipeline import _write_raster, write_inputs
 
 from arc import hydraulics, pipeline
 from arc.bathymetry import Banks
+from arc.bathymetry.banks import MAX_BANK_HEIGHT
 from arc.bathymetry.channel import carve_channel, carved_depth
 from arc.config import Configs
 from arc.hydraulics import (
@@ -21,6 +22,7 @@ from arc.rating_curve import rating_curve, section_hydraulics, section_hydraulic
 from arc.standard_step import HydraulicTable
 from arc.xsection.stream_path import stream_raster_cells, stream_row_starts
 from arc.xsection.threads import (
+    MAX_BAR_HEIGHT,
     MAX_THREAD_RISE,
     ThreadFinder,
     in_threads,
@@ -246,6 +248,34 @@ def test_a_thread_far_above_the_stream_cell_is_a_terrace_s_water() -> None:
     rows, cols, z = column_section(60)
     z[25:30] = MAX_THREAD_RISE + 0.5
     assert len(finder_for(mask, streams).threads(rows, cols, z, 10.0, 20, 60, 0.0, 7)) == 0
+
+
+def test_water_behind_a_hill_is_no_thread_however_far_the_section_reaches() -> None:
+    """Ground more than MAX_BAR_HEIGHT above the stream cell is a hill, and the water past it isn't the river's here."""
+    assert MAX_BAR_HEIGHT <= MAX_BANK_HEIGHT  # as far up as every cross section is first sampled
+    mask, streams = river_grid("bar")
+    rows, cols, z = column_section(60)
+    z[24] = MAX_BAR_HEIGHT - 0.5
+    assert len(finder_for(mask, streams).threads(rows, cols, z, 10.0, 20, 60, 0.0, 7)) == 1
+    z[24] = MAX_BAR_HEIGHT + 0.5
+    for half in (20, 10, 4):  # the last ends at the hill
+        ground = z[20 - half:21 + half]
+        assert len(finder_for(mask, streams).threads(rows, cols, ground, 10.0, 20, 60, 0.0, 7)) == 0
+
+
+def test_the_river_s_next_bend_counts_though_the_section_stops_short_of_it() -> None:
+    """A slough open upstream only, whose water comes round to the other side of the cross section by the river's next
+    bend, which crosses it again past a hill: no thread, though the ground sampled stops at the hill."""
+    mask, streams = river_grid("slough")  # open at column 80 alone
+    rows, cols, z = column_section(60)
+    z[32:35], z[8] = 40.0, 40.0
+    mask[21:39, 100:103] = 1  # the river's bend, round the hill from column 100 back past the cross section
+    mask[36:39, 20:103] = 1
+    streams[37, 20:50] = 7
+    finder = finder_for(mask, streams)
+    assert len(finder.threads(rows, cols, z, 10.0, 20, 60, 0.0, 7)) == 0
+    assert len(finder.threads(rows, cols, z[8:33], 10.0, 20, 60, 0.0, 7)) == 0
+    assert len(finder.threads(rows[8:33], cols[8:33], z[8:33], 10.0, 20, 60, 0.0, 7)) == 1  # as it was found
 
 
 def long_thread_grid(kind: str, cell: float):

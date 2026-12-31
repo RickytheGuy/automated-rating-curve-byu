@@ -13,6 +13,7 @@ out by 0.012 m and 0.010 m. In the channel little changes.
 """
 from __future__ import annotations
 
+import copy
 import math
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ from osgeo import osr
 from test_pipeline import write_inputs
 
 from arc import pipeline
+from arc.bathymetry.banks import MAX_BANK_HEIGHT
 from arc.config import Configs
 from arc.hydraulics import compound_geometry, discharge, hydraulic_profile
 from arc.outputs import vdt_dataframe
@@ -211,23 +213,28 @@ def test_over_whole_meanders_the_valley_is_the_valley_s_axis() -> None:
 # --- The meandering valley against the 2D model -----------------------------------------------------------------------
 
 
-def run_valley(folder: Path, valley: dict, *, valley_sections: bool, standard_step: bool,
-               valley_dir_dist: int = 40, valley_dir_widths: float = 16.0) -> pipeline.Results:
-    """ARC on a synthetic valley (synthetic_valley.build), with its n, its rating curves up to 1000 m^3/s."""
+def run_valley(folder: Path, valley: dict, **settings) -> pipeline.Results:
+    """ARC on a synthetic valley (valley_inputs)."""
+    return pipeline.run(Configs.from_mapping(valley_inputs(folder, valley, **settings)), quiet=True, write=False)
+
+
+def valley_inputs(folder: Path, valley: dict, *, valley_sections: bool, standard_step: bool, valley_dir_dist: int = 40,
+                  valley_dir_widths: float = 16.0, q_max: float = 1000.0) -> dict:
+    """ARC's inputs for a synthetic valley (synthetic_valley.build), with its n, its rating curves up to q_max m^3/s."""
     path = valley["path"]
     streams = np.zeros(valley["dem"].shape, np.int32)
     streams[path[:, 0], path[:, 1]] = 1
     srs = osr.SpatialReference()
     srs.ImportFromEPSG(32612)
     reaches = {1: {"start": tuple(path[0]), "end": tuple(path[-1]), "downstream": -1, "baseflow": 30.0,
-                   "q_max": 1000.0}}
+                   "q_max": q_max}}
     dx = valley["dx"]
     inputs = write_inputs(folder, valley["dem"], streams, srs, (500000.0, dx, 0.0, 4000000.0, 0.0, -dx), reaches,
                           water_n=synthetic_valley.N, land_n=synthetic_valley.N)
     inputs.update({"VDT_Database_NumIterations": 60, "Gen_Slope_Dist": 25, "Standard_Step": standard_step,
                    "Valley_Sections": valley_sections, "Valley_Dir_Dist": valley_dir_dist,
                    "Valley_Dir_Widths": valley_dir_widths})
-    return pipeline.run(Configs.from_mapping(inputs), quiet=True, write=False)
+    return inputs
 
 
 def errors(results: pipeline.Results, valley: dict, reference: dict) -> np.ndarray:
@@ -336,6 +343,20 @@ def test_both_lines_end_on_dry_ground_whichever_is_longer() -> None:
     assert (z[left + 15:left + 19] == 1.0).all() and z.size == left + 20
 
 
+def test_lines_out_to_the_raster_s_edge_are_as_long_as_each_other_where_it_is_water() -> None:
+    """The first ordinate off the raster can be nearest a cell on it (here column 39.4's, 39). With water there the line
+    went on past it, longer than the other however far both were sampled."""
+    dem = np.ones((5, 40))
+    water = np.zeros((5, 40), np.uint8)
+    water[2, 36:] = 1
+    lines = ((19.0, 2.0, -1.0, 0.0), (20.4, 2.0, 1.0, 0.0))
+    for shift, side in ((0.0, 1), (20.0, 0)):  # the longer line the left's, then the right's, which ends in the water
+        moved = tuple((x0 - shift, y0, cos, sin) for x0, y0, cos, sin in lines)
+        z, _, left, full_half = valley_overbanks(dem, np.full(dem.shape, N), moved, 1.0, 1.0, 1.0, 9e9, 500, False, 0.0,
+                                                 N, np.zeros(6, np.int64), np.empty(0, np.int64), water)
+        assert left == full_half and z.size == 2 * full_half + 1, side
+
+
 @pytest.mark.parametrize("half, uneven", [(-1, False), (-1, True), (4, False), (4, True), (500, False)])
 def test_both_lines_sampled_in_one_call_are_the_three_calls_they_replace(half: int, uneven: bool) -> None:
     """valley_overbanks gives what each line's ray_reach and then valley_lines gave, bit for bit, as sample_valley
@@ -388,6 +409,58 @@ def test_lines_each_out_to_their_own_ground_give_the_curves_of_lines_as_long_as_
     np.testing.assert_array_equal(even.curves.increments, uneven.curves.increments)
     np.testing.assert_array_equal(even.curves.metadata, uneven.curves.metadata)
     np.testing.assert_array_equal(even.curves.valley_slopes, uneven.curves.valley_slopes)
+
+
+def test_lines_stop_growing_at_the_raster_s_edge_where_it_is_water(meander_errors, tmp_path: Path, monkeypatch) -> None:
+    """Asked to reach above water that has no level (or one above the walls), as where a cross section never carries its
+    flow, a cross section's lines grow to the raster's edge and stop there, though the cells along it are water."""
+    sections = [s for s in meander_errors[False, "results"].sections if s is not None and s.xs.valley is not None]
+    inputs = valley_inputs(tmp_path, synthetic_valley.meander(), valley_sections=True, standard_step=False)
+    grid = pipeline.read_grid(Configs.from_mapping(inputs))
+    edges = np.zeros(grid.dem.shape, np.uint8)
+    edges[:3] = edges[-3:] = 1
+    grid = grid._replace(water_mask=edges)
+    lookup, water_n = pipeline.mannings_n_table(Configs.from_mapping(inputs))
+    resampler = pipeline.Resampler(grid, pipeline.ManningsN(grid.land_cover, lookup, water_n))
+    sample_valley, calls = pipeline.sample_valley, []
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        assert len(calls) < 30, "the lines are sampled over and over"
+        return sample_valley(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "sample_valley", counted)
+    past = 0
+    for section in sections[::10]:
+        section = copy.copy(section)
+        section.xs = copy.copy(section.xs)
+        calls.clear()
+        resampler.reach_above(section, math.nan)
+        valley = section.xs.valley
+        assert valley.even and valley.half == valley.full_half
+        assert not resampler.reach_above(section, math.nan)  # they have no more to grow
+        rows, cols = pipeline.valley_cells(section, grid.dx, grid.dy)
+        past += bool(rows[0] in (0, grid.dem.shape[0] - 1) or rows[-1] in (0, grid.dem.shape[0] - 1))
+    assert past  # some lines' first ordinate off the raster is nearest a cell on it
+
+
+@pytest.mark.parametrize("standard_step", [False, True], ids=["normal-depth", "standard-step"])
+def test_trimming_changes_nothing_under_water_deeper_than_banks_are_looked_for(tmp_path: Path, standard_step: bool
+                                                                               ) -> None:
+    """Water over MAX_BANK_HEIGHT (25 m) deep in a valley with steep walls: the untrimmed run's lines went out only to
+    ground that high above the stream cell, below the water, which then had walls there that the trimmed run's didn't."""
+    valley = synthetic_valley.build("meander", wall=0.5, **synthetic_valley.CASES["meander"])
+    inputs = valley_inputs(tmp_path, valley, valley_sections=True, standard_step=standard_step, q_max=250_000.0)
+    inputs["VDT_Database_NumIterations"] = 8
+    configs = Configs.from_mapping(inputs)
+    untrimmed, trimmed = (pipeline.run(configs, quiet=True, write=False, trim=trim) for trim in (False, True))
+
+    lines_ = [s.xs.valley for s in untrimmed.sections if s is not None and s.xs.valley is not None]
+    assert len(lines_) > 100 and all(v.even and v.half == v.full_half for v in lines_)
+    depths = np.nanmax(trimmed.curves.increments[:, :, 3], axis=1) - trimmed.curves.metadata[:, 3]
+    assert np.nanmax(depths) > MAX_BANK_HEIGHT
+    np.testing.assert_array_equal(untrimmed.curves.increments, trimmed.curves.increments)
+    np.testing.assert_array_equal(untrimmed.curves.metadata, trimmed.curves.metadata)
 
 
 def test_the_lines_start_at_the_banks(meander_errors) -> None:

@@ -272,7 +272,7 @@ def ray_classes(classes, water, lookup, water_value, x0, y0, cos, sin, spacing, 
 
 @njit(cache=True, error_model="numpy")
 def valley_lines(dem, mannings_n, lines, spacing, halves, dx, dy, centre, centre_n, stream_starts, stream_cols,
-                 water_mask, known):
+                 water_mask, known, edge=1 << 62):
     """The overbanks' ground and Manning's n as Valley holds them, from the two lines out from a cross section's
     banks, at least `halves` ordinates long (the left's, the right's), and how many the left has: lines[0] the left and
     lines[1] the right, each (x0, y0, cos, sin) as ray_values takes them. The ground is ray_values' with the water the
@@ -285,12 +285,15 @@ def valley_lines(dem, mannings_n, lines, spacing, halves, dx, dy, centre, centre
     A line that ends in water goes on past its own length to the first ordinate that isn't: water it ends in would be
     filled to its inner lip alone, where on a longer line the lip beyond may be lower. Ending on dry ground, each line
     is the start of any longer one, bit for bit, so that how far the lines are sampled changes nothing below the ground
-    they end at."""
+    they end at. It goes no farther than ordinate `edge`, the longer line's first off the raster (valley_overbanks'
+    full_half). The cell nearest that one can still be on the raster, and water: a line that went on past it would never
+    be as long as the other, however far both are sampled."""
     nrows, ncols = dem.shape
     counts = np.zeros(2, np.int64)
     for side in range(2):
         k = halves[side]
-        while k > 0 and _is_wet(lines[side], k, spacing, dx, dy, nrows, ncols, stream_starts, stream_cols, water_mask):
+        while 0 < k < edge and _is_wet(lines[side], k, spacing, dx, dy, nrows, ncols, stream_starts, stream_cols,
+                                       water_mask):
             k += 1
         counts[side] = k
 
@@ -386,7 +389,7 @@ def valley_overbanks(dem, mannings_n, lines, spacing, dx, dy, level, half, uneve
         halves = (max(min(half, full_half), 1), max(min(half, full_half), 1))
 
     elevations, n, left = valley_lines(dem, mannings_n, lines, spacing, halves, dx, dy, centre, centre_n,
-                                       stream_starts, stream_cols, water_mask, (ground0, ground1))
+                                       stream_starts, stream_cols, water_mask, (ground0, ground1), full_half)
     return elevations, n, left, full_half
 
 

@@ -342,11 +342,10 @@ def _target_width_banks(width, spacing, left_ordinates, right_ordinates):
     left = min(0.5 * width, left_available)
     right = min(0.5 * width, right_available)
     remaining = max(width - left - right, 0.0)
-    left_room = left_available - left
-    right_room = right_available - right
-    if remaining > 0.0 and left_room + right_room > 0.0:
-        left = min(left + remaining * left_room / (left_room + right_room), left_available)
-        right = min(right + remaining * right_room / (left_room + right_room), right_available)
+    if remaining > 0.0:
+        # One side is full, and the other takes the rest: added as it is, not shared out by how much room there is, which
+        # rounds differently on a cross section sampled further
+        left, right = min(left + remaining, left_available), min(right + remaining, right_available)
 
     return left, right
 

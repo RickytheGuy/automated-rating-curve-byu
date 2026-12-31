@@ -15,7 +15,7 @@ both upstream and downstream of the cross section. ARC cuts the mask's other str
 it, and the cells beside them, and follows the thread's water through the mask: it is a thread if its water still
 reaches the river's stream cells, those of its own reach, the reach it flows into and those that flow into it, more
 than 60 m up and down the river, and within 3 km of the stream cell either way, across the grid and along it. The
-limits are in metres, not cells, so they mean the same on any DEM. Three kinds of water are left out:
+limits are in metres, not cells, so they mean the same on any DEM. Four kinds of water are left out:
 
 - water that joins the river on one side only, as a slough, an oxbow lake open at one end or a backwater does. It
   stands still at the river's level: counted as flowing, it put the water 0.17 m too low past a slough in the tests
@@ -24,6 +24,11 @@ limits are in metres, not cells, so they mean the same on any DEM. Three kinds o
   bends back across the cross section. On the FIM benchmark's 85 sites, 10% of the cross sections would otherwise have
   taken the river's own bends as threads; with this, 1.6% have threads, nearly all on rivers with islands.
 - water whose lowest ground is more than 2 m above the stream cell's: a terrace's pond, not the river.
+- water past ground more than 25 m above the stream cell. That is a hill, not a bar, and the water behind it is the river
+  round its next bend, or another valley's.
+
+How far a cross section happens to be sampled doesn't change its threads: each one has its ground out to the first above
+25 m on both sides, and the mask's other stretches are looked for out to 3 km whatever its length.
 
 A thread's edges are half way between its last water ordinate and the first dry one either side, as the water's-edge
 banks are. Its parts within the channel's banks are the channel's own.

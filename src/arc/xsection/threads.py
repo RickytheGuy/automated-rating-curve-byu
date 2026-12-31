@@ -13,8 +13,13 @@ within THREAD_REACH metres of the stream cell across and along the grid. That le
 on one side only, as a slough, an oxbow lake open at one end or a backwater does, whose water stands still at the
 river's level. It also leaves out any stretch with a stream cell on or beside it, which is a stream of its own, or the
 river itself again where it bends back across the cross section. A thread's lowest ground is at most MAX_THREAD_RISE
-above the stream cell's: water higher up is a terrace's pond, not the river's. The limits are in metres, not cells,
-so they mean the same on any DEM.
+above the stream cell's: water higher up is a terrace's pond, not the river's. Nor is water past ground more than
+MAX_BAR_HEIGHT above the stream cell a thread: that's a hill, not a bar, and the water behind it the river round its next
+bend or another valley's. The limits are in metres, not cells, so they mean the same on any DEM.
+
+A cross section is as long as its water needs (arc.pipeline), so what it has beyond that changes with the settings.
+The threads don't: a cross section always has its ground out to the first above MAX_BAR_HEIGHT on each side, and the
+water mask's other stretches, which are cut out of it, are looked for out to THREAD_REACH however long it is.
 
 A thread is kept as the stations of its water's edges, half way between its last water ordinate and the first dry one
 either side, as the water's edge banks are (arc.bathymetry.banks). The hydraulics spread water from every vertex
@@ -33,6 +38,9 @@ from arc.portable import cos_sin
 THREAD_REACH = 3000.0  # metres: how far from the stream cell a thread's water may go to join the river
 THREAD_MARGIN = 60.0  # metres along the river beyond the cross section that a thread's water must reach either way
 MAX_THREAD_RISE = 2.0  # metres: a thread's lowest ground is at most this far above the stream cell's
+# metres: ground this far above the stream cell parts two valleys. No more than arc.bathymetry's MAX_BANK_HEIGHT, which
+# every cross section is first sampled out to on both sides (arc.pipeline.sample_section)
+MAX_BAR_HEIGHT = 25.0
 
 _UNSEEN, _CUT, _SEEN = 0, 1, 2
 
@@ -167,7 +175,8 @@ def section_threads(mask, starts, stream_cols, stream_ids, river, rows, cols, el
                     direction, dx, dy, reach_rows, reach_cols, margin, max_rise, state, queue):
     """A cross section's threads (see the notes above), a row for each, the stations of its water's two edges, those
     within THREAD_REACH of the stream cell; and the queue (see _joins_both_ways). The cross section's ordinates fall in
-    cells rows and cols, its stream cell's (row, col) in the middle, with these elevations, spacing metres apart;
+    cells rows and cols, its stream cell's (row, col) in the middle, spacing metres apart, and have these elevations,
+    which can stop short of the cells on both sides alike, but not of the first ground above MAX_BAR_HEIGHT;
     direction is the stream's (arc.xsection.sampling's convention), and river the reach IDs whose stream cells are the
     river's. The search looks reach_rows rows and reach_cols columns either way, margin is the metres along the river
     beyond the cross section a thread's water must reach, and state and queue are work space for _joins_both_ways."""
@@ -176,7 +185,16 @@ def section_threads(mask, starts, stream_cols, stream_ids, river, rows, cols, el
     full = rows.size // 2
     half = min(full, int(THREAD_REACH / spacing))
     rows, cols = rows[full - half:full + half + 1], cols[full - half:full + half + 1]
-    elevations = elevations[full - half:full + half + 1]
+    # How many of them on each side are before the first ground too high for a bar
+    middle = elevations.size // 2
+    room = np.zeros(2, np.int64)
+    for side in range(2):
+        step = 2 * side - 1
+        k = 0
+        while k < min(half, middle) and not elevations[middle + step * (k + 1)] - elevations[middle] > MAX_BAR_HEIGHT:
+            k += 1
+        room[side] = k
+
     size = rows.size
     center = size // 2
     water = np.zeros(size, np.bool_)
@@ -188,15 +206,17 @@ def section_threads(mask, starts, stream_cols, stream_ids, river, rows, cols, el
     out = np.empty((runs.shape[0], 2))
     count = 0
     cos, sin = cos_sin(direction)
-    highest = elevations[center] + max_rise
+    highest = elevations[middle] + max_rise
     for k in range(runs.shape[0]):
         first, last = runs[k, 0], runs[k, 1]
-        if first <= center <= last:
+        # Its ordinates this side of any such ground
+        inner, outer = max(first, center - room[0]), min(last, center + room[1])
+        if first <= center <= last or inner > outer:
             continue
 
         lowest = np.inf
-        for i in range(first, last + 1):
-            lowest = min(lowest, elevations[i])
+        for i in range(inner, outer + 1):
+            lowest = min(lowest, elevations[middle + i - center])
         if not lowest <= highest:
             continue
 
@@ -206,8 +226,8 @@ def section_threads(mask, starts, stream_cols, stream_ids, river, rows, cols, el
         joins, queue = _joins_both_ways(mask, starts, stream_cols, stream_ids, river, rows, cols, runs, k, row, col, cos,
                                         sin, dx, dy, reach_rows, reach_cols, margin, state, queue)
         if joins:
-            out[count, 0] = (first - center - 0.5) * spacing
-            out[count, 1] = (last - center + 0.5) * spacing
+            out[count, 0] = (inner - center - 0.5) * spacing
+            out[count, 1] = (outer - center + 0.5) * spacing
             count += 1
 
     return out[:count].copy(), queue
@@ -246,7 +266,9 @@ class ThreadFinder:
 
     def threads(self, rows: np.ndarray, cols: np.ndarray, elevations: np.ndarray, spacing: float, row: int, col: int,
                 direction: float, reach: int) -> np.ndarray:
-        """A cross section's threads (section_threads), a row for each: the stations of its water's edges."""
+        """A cross section's threads (section_threads), a row for each: the stations of its water's edges. rows and cols
+        are its ordinates' cells out to THREAD_REACH on both sides, or the raster's edge, though its elevations may stop
+        short of them."""
         threads, self.queue = section_threads(
             self.mask, self.starts, self.stream_cols, self.stream_ids, self.river(int(reach)), rows, cols,
             np.asarray(elevations, np.float64), float(spacing), int(row), int(col), float(direction), self.dx, self.dy,

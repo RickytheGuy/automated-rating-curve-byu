@@ -91,7 +91,7 @@ import tqdm
 from numba import njit
 from scipy.ndimage import distance_transform_edt
 
-from arc import LOG
+from arc import LOG, _compile_cache  # noqa: F401 (_compile_cache makes numba's cache safe for runs started together)
 from arc._log import logging_format
 from arc._memory import RELEASE_EVERY, release_freed_memory
 from arc.bathymetry import (
@@ -215,6 +215,7 @@ TRIM_MARGIN = 3.0  # metres
 # (Resampler.reach_banks): most are trimmed well short of that
 FIRST_SAMPLE_HEIGHT = 6.0  # metres
 VALLEY_MARGIN = 0.5  # metres: how far past the water a step works at a valley's overbanks are extended to reach above
+TO_THE_EDGE = 1 << 62  # ordinates: more than any line has on a raster, for all it has (sample_valley's half)
 TRIM_SAMPLE_START = 64  # ordinates either side of the centre: the Manning's n sampled first for trim_wse
 # A trimmed cross section with at least this many ordinates lets its ordinates' cells go until a step asks for them
 # (Section.forget_cells): a flat tile's cross sections, thousands of ordinates long, held gigabytes of them, while
@@ -1238,6 +1239,17 @@ def with_threads(banks: Banks | None, threads: np.ndarray | None) -> Banks | Non
     return banks._replace(left=max(float(banks.left), left), right=max(float(banks.right), right))
 
 
+def cells_within(section: Section, reach: float, grid: Grid) -> tuple[np.ndarray, np.ndarray]:
+    """The rows and columns of a cross section's ordinates out to `reach` metres either side at least, or the raster's
+    edge: its own, or where it is shorter than that, those it would have."""
+    half = min(int(reach / float(section.xs.ordinate_distance)), section.full_half)
+    if section.xs.elevations.size // 2 >= half:
+        return section.rows, section.cols
+
+    return ordinate_cells(section.row, section.col, section.direction,
+                          _length_for(half, float(section.xs.ordinate_distance)), grid.dx, grid.dy)
+
+
 def set_water_roughness(xs: XSection, banks: Banks | None, water_n: float) -> None:
     """Give the ordinates between a cross section's valid banks (set_in_bank_roughness) and in its threads the water's
     Manning's n."""
@@ -1608,8 +1620,12 @@ class Resampler:
         if valley.even and min(int(half), valley.full_half) <= valley.half:
             return False
         
-        section.xs.valley = sample_valley(self.grid, self.mannings_n, section, valley.direction, valley.sinuosity,
-                                          valley.slope_ratio, int(half))
+        longer = sample_valley(self.grid, self.mannings_n, section, valley.direction, valley.sinuosity,
+                               valley.slope_ratio, int(half))
+        if longer.elevations.size <= valley.elevations.size:
+            return False  # or reach_above would ask for the same lines for ever
+
+        section.xs.valley = longer
         return True
 
     def hold_width(self, section: Section, width: float) -> bool:
@@ -1803,12 +1819,14 @@ class ValleyOverbanks:
     The bathymetry gives each carved cross section a profile as long as the cross section (carve_channel), doubling
     what it takes; attached right after its carve, a cross section gives up all but its channel before the next is
     carved, rather than every one holding both until all are (apply_bathymetry's `carved`). With `uneven`, each of a
-    valley's lines goes out only as far as its own ground above the level (sample_valley)."""
+    valley's lines goes out only as far as its own ground above the level (sample_valley), and with `whole`, both go out
+    to the raster's edge, for a run that never extends them."""
 
     def __init__(self, configs: Configs, grid: Grid, cells: Cells, sections: list[Section], mannings_n: ManningsN,
-                 slopes: np.ndarray, channel_only: bool = False, uneven: bool = False):
+                 slopes: np.ndarray, channel_only: bool = False, uneven: bool = False, whole: bool = False):
         self.configs, self.grid, self.cells, self.sections = configs, grid, cells, sections
         self.mannings_n, self.slopes, self.channel_only, self.uneven = mannings_n, slopes, channel_only, uneven
+        self.half = TO_THE_EDGE if whole else None
         self.axes = None
         self.attached = np.zeros(len(sections), dtype=np.bool_)
         self.count = 0
@@ -1841,7 +1859,7 @@ class ValleyOverbanks:
 
         xs.valley = sample_valley(self.grid, self.mannings_n, section, direction, sinuosity,
                                   slope_ratio(float(self.slopes[k]), float(mean_slopes[k]), sinuosity),
-                                  uneven=self.uneven)
+                                  self.half, uneven=self.uneven)
         if self.channel_only:
             trim_to_channel(section)
 
@@ -2715,7 +2733,7 @@ def _run(configs: Configs, *, quiet: bool, write: bool, trim: bool) -> Results:
                                                ceiling=ceiling)
             section.hydraulic_banks = dividing_banks(section, section.banks)
             if finder is not None:
-                section.threads = finder.threads(section.rows, section.cols, section.xs.elevations,
+                section.threads = finder.threads(*cells_within(section, THREAD_REACH, grid), section.xs.elevations,
                                                  section.xs.ordinate_distance, section.row, section.col,
                                                  section.direction, int(cells.reaches[k]))
                 section.xs.threads = threads_beyond(section.threads, section.hydraulic_banks)
@@ -2790,7 +2808,7 @@ def _run(configs: Configs, *, quiet: bool, write: bool, trim: bool) -> Results:
     # The hydraulics see the sea as open water, where finding the banks and carving had walls
     sea_grid = with_the_sea(configs, grid)
     valleys = ValleyOverbanks(configs, sea_grid, cells, sections, mannings_n, slopes,
-                              channel_only=trim and not configs.xs_out_file, uneven=trim) \
+                              channel_only=trim and not configs.xs_out_file, uneven=trim, whole=not trim) \
         if configs.valley_sections else None
     bathymetry = None
     if configs.bathy_out_file:
